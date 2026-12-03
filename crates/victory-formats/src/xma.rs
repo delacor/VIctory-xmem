@@ -1870,4 +1870,610 @@ mod tests {
             assert!(errors == 0 && snr > 40.0);
         }
     }
+
+    // Synthetic streams: frames built as the decoder reads them, which the
+    // noise cannot be (a frame that decodes).
+
+    /// The Huffman tables as `Vlc::new` codes them: left-aligned code,
+    /// length, symbol, in table order.
+    struct Reference {
+        scale: Vec<(u32, u8, i32)>,
+        scale_rl: Vec<(u32, u8, i32)>,
+        coef: [Vec<(u32, u8, i32)>; 2],
+        vec4: Vec<(u32, u8, i32)>,
+        vec2: Vec<(u32, u8, i32)>,
+        vec1: Vec<(u32, u8, i32)>,
+    }
+
+    fn coded(entries: impl Iterator<Item = (i32, u8)>) -> Vec<(u32, u8, i32)> {
+        let mut code = 0u64;
+        entries
+            .map(|(symbol, len)| {
+                let entry = (code as u32, len, symbol);
+                code += 1 << (32 - len);
+                entry
+            })
+            .collect()
+    }
+
+    fn reference() -> Reference {
+        let pairs = |t: &'static [(u16, u8)], offset: i32| {
+            coded(t.iter().map(move |&(s, l)| (s as i32 + offset, l)))
+        };
+        Reference {
+            scale: pairs(&SCALE, -60),
+            scale_rl: pairs(&SCALE_RL, 0),
+            coef: [
+                coded(
+                    COEF0_SYMS
+                        .iter()
+                        .zip(COEF0_LENS)
+                        .map(|(&s, l)| (s as i32, l)),
+                ),
+                pairs(&COEF1, 0),
+            ],
+            vec4: coded(
+                VEC4_SYMS
+                    .iter()
+                    .zip(VEC4_LENS)
+                    .map(|(&s, l)| (s as i32 - 1, l)),
+            ),
+            vec2: pairs(&VEC2, -1),
+            vec1: pairs(&VEC1, 0),
+        }
+    }
+
+    /// A frame under construction: its bits, MSB first.
+    struct Writer {
+        bytes: Vec<u8>,
+        bits: usize,
+    }
+
+    impl Writer {
+        fn new() -> Writer {
+            Writer {
+                bytes: Vec::new(),
+                bits: 0,
+            }
+        }
+
+        /// Writes the low `n` bits of `value`.
+        fn put(&mut self, n: u32, value: u32) {
+            for i in (0..n).rev() {
+                if self.bits.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                self.bytes[self.bits / 8] |= (((value >> i) & 1) as u8) << (7 - self.bits % 8);
+                self.bits += 1;
+            }
+        }
+
+        /// Writes the code `codes` gives `symbol`.
+        fn code(&mut self, codes: &[(u32, u8, i32)], symbol: i32) {
+            let &(code, len, _) = codes.iter().find(|&&c| c.2 == symbol).unwrap();
+            self.put(u32::from(len), code >> (32 - u32::from(len)));
+        }
+
+        /// The symbol of `codes` a source the code fits would send: the one
+        /// a random 32-bit word starts with.
+        fn pick(noise: &mut Noise, codes: &[(u32, u8, i32)]) -> i32 {
+            let word = noise.next() as u32;
+            let index = codes.partition_point(|c| c.0 <= word) - 1;
+            codes[index].2
+        }
+
+        /// Writes a code of `codes` as a source the code fits would send it.
+        fn draw(&mut self, noise: &mut Noise, codes: &[(u32, u8, i32)]) -> i32 {
+            let symbol = Writer::pick(noise, codes);
+            self.code(codes, symbol);
+            symbol
+        }
+    }
+
+    /// Writes a `large_value` and gives it.
+    fn put_large(w: &mut Writer, noise: &mut Noise) -> u32 {
+        let n = [8, 16, 24, 31][if noise.below(4) == 0 {
+            noise.below(4)
+        } else {
+            0
+        }];
+        for _ in (8..n).step_by(8) {
+            w.put(1, 1);
+        }
+        if n < 31 {
+            w.put(1, 0);
+        }
+        let value = noise.next() as u32;
+        w.put(n, value);
+        value & ((1u32 << n) - 1)
+    }
+
+    /// One channel of a stream under construction: what `Channel` keeps of
+    /// a frame's subframes, and the scale factor set in use, which frames
+    /// share.
+    struct StreamChannel {
+        subframe_len: [usize; MAX_SUBFRAMES],
+        num_subframes: usize,
+        cur: usize,
+        decoded: usize,
+        reuse_sf: bool,
+        scale_factor_idx: usize,
+    }
+
+    /// Makes the frames of a stream for a decoder: every choice the format
+    /// offers is made at random and every Huffman code drawn as a source
+    /// the code fits would send it, so the decoder reads frames that decode
+    /// through all its paths.
+    struct Stream {
+        noise: Noise,
+        channels: [StreamChannel; 2],
+    }
+
+    impl Stream {
+        fn new(seed: u64) -> Stream {
+            Stream {
+                noise: Noise(seed),
+                channels: [Stream::channel(), Stream::channel()],
+            }
+        }
+
+        fn channel() -> StreamChannel {
+            StreamChannel {
+                subframe_len: [0; MAX_SUBFRAMES],
+                num_subframes: 0,
+                cur: 0,
+                decoded: 0,
+                reuse_sf: false,
+                scale_factor_idx: 0,
+            }
+        }
+
+        /// One frame of `decoder`'s stream: its bytes from the length field
+        /// on, and its bit count.
+        fn frame(&mut self, decoder: &Decoder, r: &Reference) -> (Vec<u8>, usize) {
+            loop {
+                let frame = self.any_frame(decoder, r);
+                if frame.1 < 0x7fff {
+                    return frame;
+                }
+            }
+        }
+
+        /// The same, whatever its length (the length field holds 15 bits).
+        fn any_frame(&mut self, decoder: &Decoder, r: &Reference) -> (Vec<u8>, usize) {
+            let channels = decoder.channels();
+            let mut w = Writer::new();
+            w.put(LENGTH_BITS, 0);
+            for ch in &mut self.channels {
+                (ch.num_subframes, ch.cur, ch.decoded, ch.reuse_sf) = (0, 0, 0, false);
+            }
+            // The tile header, as `tile_header` reads it: subframes of sizes
+            // that fit, encoded as `subframe_length` reads them.
+            let mut num_samples = [0; 2];
+            let mut min_channel_len = 0;
+            let mut channels_for_cur_subframe = channels;
+            let fixed = self.noise.below(2) == 1;
+            w.put(1, fixed as u32);
+            loop {
+                let mut contains = [false; 2];
+                for c in 0..channels {
+                    let at_min = num_samples[c] == min_channel_len;
+                    let forced = fixed
+                        || channels_for_cur_subframe == 1
+                        || min_channel_len == FRAME_SAMPLES - MIN_SUBFRAME;
+                    let bit = at_min && !forced && {
+                        let bit = self.noise.below(2) == 1;
+                        w.put(1, bit as u32);
+                        bit
+                    };
+                    contains[c] = at_min && (forced || bit);
+                }
+                let len = if min_channel_len == FRAME_SAMPLES - MIN_SUBFRAME {
+                    MIN_SUBFRAME
+                } else {
+                    let sizes: Vec<_> = [
+                        (FRAME_SAMPLES, 0, 1),
+                        (FRAME_SAMPLES / 2, 0b10, 2),
+                        (MIN_SUBFRAME, 0b11, 2),
+                    ]
+                    .into_iter()
+                    .filter(|&(len, _, _)| min_channel_len + len <= FRAME_SAMPLES)
+                    .collect();
+                    let &(len, bits, n) = &sizes[self.noise.below(sizes.len())];
+                    w.put(n, bits);
+                    len
+                };
+                min_channel_len += len;
+                for c in 0..channels {
+                    let ch = &mut self.channels[c];
+                    if contains[c] {
+                        ch.subframe_len[ch.num_subframes] = len;
+                        ch.num_subframes += 1;
+                        num_samples[c] += len;
+                    } else if num_samples[c] <= min_channel_len {
+                        if num_samples[c] < min_channel_len {
+                            channels_for_cur_subframe = 0;
+                            min_channel_len = num_samples[c];
+                        }
+                        channels_for_cur_subframe += 1;
+                    }
+                }
+                if min_channel_len >= FRAME_SAMPLES {
+                    break;
+                }
+            }
+            // Post-processing transform, dynamic range gain, trims.
+            if channels > 1 {
+                let present = self.noise.below(4) == 0;
+                w.put(1, present as u32);
+                if present {
+                    w.put(1, 1);
+                    w.put(16, self.noise.next() as u32);
+                }
+            }
+            w.put(8, self.noise.next() as u32);
+            let trimmed = self.noise.below(4) == 0;
+            w.put(1, trimmed as u32);
+            if trimmed {
+                for _ in 0..2 {
+                    if self.noise.below(2) == 0 {
+                        w.put(1, 1);
+                        w.put(10, self.noise.next() as u32);
+                    } else {
+                        w.put(1, 0);
+                    }
+                }
+            }
+            // The subframes, in the order `subframe` takes them.
+            loop {
+                let (mut offset, mut len) = (FRAME_SAMPLES, FRAME_SAMPLES);
+                for ch in &self.channels[..channels] {
+                    if offset > ch.decoded {
+                        offset = ch.decoded;
+                        len = ch.subframe_len[ch.cur];
+                    }
+                }
+                let members: Vec<usize> = (0..channels)
+                    .filter(|&c| {
+                        let ch = &self.channels[c];
+                        offset == ch.decoded
+                            && ch.cur < ch.num_subframes
+                            && len == ch.subframe_len[ch.cur]
+                    })
+                    .collect();
+                assert!(!members.is_empty());
+                self.subframe(&mut w, decoder, r, &members, len);
+                for &c in &members {
+                    let ch = &mut self.channels[c];
+                    (ch.decoded, ch.cur) = (ch.decoded + len, ch.cur + 1);
+                }
+                if self.channels[..channels]
+                    .iter()
+                    .all(|ch| ch.decoded == FRAME_SAMPLES)
+                {
+                    break;
+                }
+            }
+            let bits = w.bits;
+            set_bits(&mut w.bytes, 0, LENGTH_BITS, bits as u32);
+            (w.bytes, bits)
+        }
+
+        /// One subframe of `len` samples for `members`, the decoder's
+        /// channel indexes: as `subframe`, `scale_factors` and
+        /// `coefficients` read it.
+        fn subframe(
+            &mut self,
+            w: &mut Writer,
+            decoder: &Decoder,
+            r: &Reference,
+            members: &[usize],
+            len: usize,
+        ) {
+            let channels = decoder.channels();
+            let table_idx = log2(FRAME_SAMPLES / len) as usize;
+            let num_bands = decoder.num_sfb[table_idx];
+            // No fill bits, no reserved bit set.
+            w.put(1, 0);
+            w.put(1, 0);
+            // `channel_transform`.
+            if channels > 1 {
+                w.put(1, 0);
+                if members.len() == 2 && self.noise.below(4) == 0 {
+                    // A transform, of every band or band by band.
+                    w.put(1, 0);
+                    if self.noise.below(2) == 0 {
+                        w.put(1, 1);
+                    } else {
+                        w.put(1, 0);
+                        for _ in 0..num_bands {
+                            w.put(1, self.noise.below(2) as u32);
+                        }
+                    }
+                } else if members.len() == 2 {
+                    w.put(1, 1);
+                    w.put(1, 0);
+                }
+            }
+            // Coefficients sent, for most channels.
+            let transmit: Vec<bool> = members.iter().map(|_| self.noise.below(8) != 0).collect();
+            for &t in &transmit {
+                w.put(1, t as u32);
+            }
+            let mut num_vec_coeffs = vec![len; members.len()];
+            let mut counted = false;
+            if transmit.iter().any(|&t| t) {
+                // A count of vector-coded coefficients, at times.
+                counted = self.noise.below(4) == 0;
+                w.put(1, counted as u32);
+                if counted {
+                    let num_bits = log2(len.div_ceil(4)) + 1;
+                    for n in &mut num_vec_coeffs {
+                        let quarters = self.noise.below(len / 4 + 1);
+                        w.put(num_bits, quarters as u32);
+                        *n = quarters << 2;
+                    }
+                }
+                // Quantisation step: a 6-bit signed value, at times an escape.
+                let step = self.noise.below(64) as i32 - 32;
+                w.put(6, step as u32);
+                if step == -32 || step == 31 {
+                    while self.noise.below(4) == 0 {
+                        w.put(5, 31);
+                    }
+                    w.put(5, self.noise.below(31) as u32);
+                }
+                if members.len() > 1 {
+                    // Per-channel modifiers.
+                    let modifier_len = self.noise.below(8) as u32;
+                    w.put(3, modifier_len);
+                    for _ in members {
+                        if self.noise.below(4) == 0 {
+                            w.put(1, 1);
+                            if modifier_len > 0 {
+                                w.put(modifier_len, self.noise.next() as u32);
+                            }
+                        } else {
+                            w.put(1, 0);
+                        }
+                    }
+                }
+                // `scale_factors`.
+                for &c in members {
+                    let sent = self.channels[c].cur == 0 || {
+                        let bit = self.noise.below(4) != 0;
+                        w.put(1, bit as u32);
+                        bit
+                    };
+                    if !sent {
+                        continue;
+                    }
+                    let target = 1 - self.channels[c].scale_factor_idx;
+                    if self.channels[c].reuse_sf {
+                        // Runs over the scale factors of the subframe before.
+                        let mut band = 0;
+                        while band < num_bands {
+                            if self.noise.below(4) == 0 {
+                                w.code(&r.scale_rl, 1);
+                                break;
+                            }
+                            let max_run = num_bands - 1 - band;
+                            band += if self.noise.below(4) == 0 {
+                                // The escape: a 14-bit run, level and sign.
+                                let run = self.noise.below(max_run.min(63) + 1) as u32;
+                                let level = (self.noise.next() >> 56) as u32;
+                                w.code(&r.scale_rl, 0);
+                                w.put(14, level << 6 | run << 1 | self.noise.below(2) as u32);
+                                run as usize
+                            } else {
+                                let runs: Vec<usize> = (2..SCALE_RL_RUN.len())
+                                    .filter(|&i| usize::from(SCALE_RL_RUN[i]) <= max_run)
+                                    .collect();
+                                let symbol = runs[self.noise.below(runs.len())];
+                                w.code(&r.scale_rl, symbol as i32);
+                                w.put(1, self.noise.below(2) as u32);
+                                usize::from(SCALE_RL_RUN[symbol])
+                            };
+                            band += 1;
+                        }
+                    } else {
+                        // A step, then a scale factor per band.
+                        w.put(2, self.noise.below(4) as u32);
+                        for _ in 0..num_bands {
+                            w.draw(&mut self.noise, &r.scale);
+                        }
+                    }
+                    let ch = &mut self.channels[c];
+                    ch.scale_factor_idx = target;
+                    ch.reuse_sf = true;
+                }
+            }
+            // `coefficients`.
+            for (i, _) in members.iter().enumerate() {
+                if transmit[i] {
+                    self.coefficients(w, r, len, num_vec_coeffs[i], counted);
+                }
+            }
+        }
+
+        /// `coefficients` for one channel: `num_vec_coeffs` vector-coded
+        /// coefficients (`counted`: that count was sent), then run-level
+        /// coded ones up to the end of the subframe.
+        fn coefficients(
+            &mut self,
+            w: &mut Writer,
+            r: &Reference,
+            len: usize,
+            num_vec_coeffs: usize,
+            counted: bool,
+        ) {
+            let table = self.noise.below(2);
+            let coef = &r.coef[table];
+            let runs: &[u16] = if table == 1 { &COEF1_RUN } else { &COEF0_RUN };
+            w.put(1, table as u32);
+            let mut rl_mode = false;
+            let mut cur = 0;
+            let mut num_zeros = 0;
+            while (counted || !rl_mode) && cur + 3 < num_vec_coeffs {
+                let mut vals = [0u32; 4];
+                let idx = w.draw(&mut self.noise, &r.vec4);
+                if idx < 0 {
+                    // Two pairs, each in a code or in two single values.
+                    for i in [0, 2] {
+                        let idx = w.draw(&mut self.noise, &r.vec2);
+                        if idx < 0 {
+                            for v in &mut vals[i..i + 2] {
+                                let x = w.draw(&mut self.noise, &r.vec1);
+                                *v = if x as usize == VEC1.len() - 1 {
+                                    x as u32 + put_large(w, &mut self.noise)
+                                } else {
+                                    x as u32
+                                };
+                            }
+                        } else {
+                            vals[i..i + 2]
+                                .copy_from_slice(&[(idx >> 4) as u32, (idx & 0xf) as u32]);
+                        }
+                    }
+                } else {
+                    vals = [
+                        (idx >> 12) as u32,
+                        ((idx >> 8) & 0xf) as u32,
+                        ((idx >> 4) & 0xf) as u32,
+                        (idx & 0xf) as u32,
+                    ];
+                }
+                for &v in &vals {
+                    if v != 0 {
+                        // The sign, read once the group's codes are.
+                        w.put(1, self.noise.below(2) as u32);
+                        num_zeros = 0;
+                    } else {
+                        num_zeros += 1;
+                        rl_mode |= num_zeros > len >> 8;
+                    }
+                    cur += 1;
+                }
+            }
+            let esc_len = log2(len - 1) + 1;
+            let mut offset = cur;
+            while offset < len {
+                // The end of the coefficients, as late as in dense subframes.
+                let code = loop {
+                    let code = Writer::pick(&mut self.noise, coef);
+                    if code != 1 || self.noise.below(4) == 0 {
+                        break code;
+                    }
+                };
+                w.code(coef, code);
+                if code > 1 {
+                    // A run, then the level's sign.
+                    offset += usize::from(runs[code as usize]);
+                    w.put(1, self.noise.below(2) as u32);
+                } else if code == 1 {
+                    // The end of the channel's coefficients.
+                    break;
+                } else {
+                    // An escape: a value, an optional run, the sign.
+                    put_large(w, &mut self.noise);
+                    match self.noise.below(4) {
+                        0 => w.put(1, 0),
+                        1 | 2 => {
+                            // A short run.
+                            let extra = self.noise.below(4);
+                            w.put(1, 1);
+                            w.put(1, 0);
+                            w.put(2, extra as u32);
+                            offset += extra + 1;
+                        }
+                        _ => {
+                            // A long run, or a broken escape.
+                            w.put(1, 1);
+                            w.put(1, 1);
+                            if self.noise.below(8) == 0 {
+                                // A broken escape ends the coefficients.
+                                w.put(1, 1);
+                                break;
+                            }
+                            let extra = self.noise.below(len);
+                            w.put(1, 0);
+                            w.put(esc_len, extra as u32);
+                            offset += extra + 4;
+                        }
+                    }
+                    w.put(1, self.noise.below(2) as u32);
+                }
+                offset += 1;
+            }
+        }
+    }
+
+    /// FNV-1a of a decode's samples: decoders of different versions, or
+    /// on different runs, give the same.
+    fn checksum(samples: &[i16]) -> u64 {
+        samples
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            })
+    }
+
+    /// Synthetic streams, mono and stereo at every sample rate: every frame
+    /// decodes to a frame of samples. The checksums (with `--nocapture`)
+    /// stay the same while the decoder's output does.
+    #[test]
+    fn synthetic_streams_decode() {
+        let r = reference();
+        let mut noise = Noise(0x3c6e_f372_fe94_f82b);
+        for channels in [1, 2] {
+            for rate in [24_000, 32_000, 44_100, 48_000] {
+                let mut decoder = Decoder::new(channels, rate);
+                let mut stream = Stream::new(noise.next() | 1);
+                let mut pcm = Vec::new();
+                for _ in 0..64 {
+                    let (data, bits) = stream.frame(&decoder, &r);
+                    decoder
+                        .decode(&data, bits, &mut pcm)
+                        .unwrap_or_else(|e| panic!("{channels} channels, {rate} Hz: {e}"));
+                }
+                assert_eq!(pcm.len(), 64 * FRAME_SAMPLES * channels);
+                println!(
+                    "{channels} channels, {rate} Hz: checksum {:016x}",
+                    checksum(&pcm)
+                );
+                decoder.flush(&mut pcm);
+            }
+        }
+    }
+
+    /// Release benchmark of decoding synthetic streams, mono and stereo:
+    /// `cargo test --release -p victory-formats decode_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn decode_throughput() {
+        let r = reference();
+        for channels in [1, 2] {
+            let mut decoder = Decoder::new(channels, 48_000);
+            let mut stream = Stream::new(0xa54f_f53a_5f1d_05f7);
+            let frames: Vec<(Vec<u8>, usize)> =
+                (0..512).map(|_| stream.frame(&decoder, &r)).collect();
+            let mut pcm = Vec::new();
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                decoder.reset();
+                pcm.clear();
+                let started = std::time::Instant::now();
+                for (data, bits) in &frames {
+                    decoder.decode(data, *bits, &mut pcm).unwrap();
+                }
+                best = best.min(started.elapsed().as_secs_f64() * 1e6 / frames.len() as f64);
+            }
+            println!(
+                "{channels} channels: {best:.1} µs per frame ({} bits on average), checksum {:016x}",
+                frames.iter().map(|f| f.1).sum::<usize>() / frames.len(),
+                checksum(&pcm)
+            );
+        }
+    }
 }

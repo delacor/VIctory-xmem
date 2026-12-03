@@ -205,7 +205,23 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    /// The 32 bits at `pos`, MSB first; past the data there are zeros.
     fn peek32(&self) -> u32 {
+        let byte = self.pos / 8;
+        let shift = self.pos % 8;
+        match self
+            .data
+            .get(byte..)
+            .and_then(|data| data.first_chunk::<8>())
+        {
+            // One load; the bytes past the word are shifted out.
+            Some(bytes) => (u64::from_be_bytes(*bytes) << shift >> 32) as u32,
+            None => self.peek32_by_bytes(),
+        }
+    }
+
+    /// The same, a byte at a time: for the last seven bytes of the data.
+    fn peek32_by_bytes(&self) -> u32 {
         let mut v = 0u64;
         let byte = self.pos / 8;
         for i in 0..5 {
@@ -240,11 +256,35 @@ impl Bits<'_> {
     }
 }
 
+/// One entry of a [`Vlc`]'s lookup table.
+#[derive(Clone, Copy)]
+struct Entry {
+    /// A code's symbol, or the index of the first entry of a sub-table.
+    value: u16,
+    /// A code's length, 0 where the primary table holds a sub-table.
+    len: u8,
+    /// A sub-table's width in bits, 0 for a code.
+    bits: u8,
+}
+
+impl Entry {
+    const EMPTY: Entry = Entry {
+        value: 0,
+        len: 0,
+        bits: 0,
+    };
+}
+
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
-/// handed out in table order, each the next free one of its length.
+/// handed out in table order, each the next free one of its length. Decoding
+/// is a lookup: the top `bits` bits of the stream index the primary table,
+/// whose entry is the code when that is at most `bits` bits long, and
+/// otherwise the root of a sub-table that the next bits index.
 struct Vlc {
-    /// Left-aligned code, length, symbol; sorted by code.
-    codes: Vec<(u32, u8, i32)>,
+    /// The 2^`bits` entries of the primary table, then each sub-table.
+    table: Vec<Entry>,
+    /// The primary table's width in bits.
+    bits: u32,
 }
 
 impl Vlc {
@@ -255,16 +295,105 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let longest = u32::from(codes.iter().map(|c| c.1).max().unwrap_or(1));
+        // The width with the fewest entries, the primary table counted
+        // twice: every symbol reads it.
+        let bits = (1..=longest)
+            .min_by_key(|&bits| entry_count(&codes, bits) + (1usize << bits))
+            .unwrap_or(1);
+        Vlc {
+            table: lookup_table(&codes, bits),
+            bits,
+        }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
-        symbol
+        let mut e = self.table[(v >> (32 - self.bits)) as usize];
+        if e.len == 0 {
+            let shift = 32 - self.bits - u32::from(e.bits);
+            let index = (v >> shift) & ((1 << e.bits) - 1);
+            e = self.table[usize::from(e.value) + index as usize];
+        }
+        bits.pos += usize::from(e.len);
+        i32::from(e.value as i16)
     }
+}
+
+/// The primary table indexes (of 2^`bits`) whose codes are longer than
+/// `bits` bits, each with the longest code it holds: they get a sub-table.
+/// The codes of one primary index are consecutive, the codes being sorted.
+fn sub_tables(codes: &[(u32, u8, i32)], bits: u32) -> Vec<(usize, u8)> {
+    let mut roots: Vec<(usize, u8)> = Vec::new();
+    for &(code, len, _) in codes {
+        if u32::from(len) <= bits {
+            continue;
+        }
+        let index = (code >> (32 - bits)) as usize;
+        match roots.last_mut() {
+            Some(root) if root.0 == index => root.1 = root.1.max(len),
+            _ => roots.push((index, len)),
+        }
+    }
+    roots
+}
+
+/// The entries of the table [`lookup_table`] builds with a primary table of
+/// 2^`bits` entries.
+fn entry_count(codes: &[(u32, u8, i32)], bits: u32) -> usize {
+    (1usize << bits)
+        + sub_tables(codes, bits)
+            .iter()
+            .map(|&(_, longest)| 1usize << (u32::from(longest) - bits))
+            .sum::<usize>()
+}
+
+/// The lookup table for `codes` (sorted, left-aligned): the 2^`bits` entries
+/// of the primary table, indexed by the top `bits` bits of the stream, then
+/// each sub-table after it. Every entry holds the code that the 32 bits
+/// ahead starting with its range fall in: what a binary search over `codes`
+/// by the 32 bits ahead returns.
+fn lookup_table(codes: &[(u32, u8, i32)], bits: u32) -> Vec<Entry> {
+    // The index of the last code that is at most `v`.
+    let answer = |v: u64| codes.partition_point(|c| u64::from(c.0) <= v) - 1;
+    let entry = |i: usize| Entry {
+        value: codes[i].2 as u16,
+        len: codes[i].1,
+        bits: 0,
+    };
+    let mut table = vec![Entry::EMPTY; 1usize << bits];
+    let width = 32 - bits;
+    let mut roots = sub_tables(codes, bits).into_iter().peekable();
+    for index in 0..1usize << bits {
+        let start = (index as u64) << width;
+        // The range of the top `bits` bits: one code's, or a sub-table's.
+        let sub_width = match roots.peek().copied() {
+            Some((root, longest)) if root == index => {
+                roots.next();
+                u32::from(longest) - bits
+            }
+            _ => {
+                debug_assert_eq!(answer(start), answer(start + (1u64 << width) - 1));
+                table[index] = entry(answer(start));
+                continue;
+            }
+        };
+        let at = table.len();
+        debug_assert!(
+            at + (1usize << sub_width) <= 1 << 16,
+            "sub-table index overflows u16"
+        );
+        table[index] = Entry {
+            value: at as u16,
+            len: 0,
+            bits: sub_width as u8,
+        };
+        table.resize(at + (1usize << sub_width), Entry::EMPTY);
+        for sub in 0..1usize << sub_width {
+            table[at + sub] = entry(answer(start + ((sub as u64) << (width - sub_width))));
+        }
+    }
+    table
 }
 
 struct Codes {
@@ -2473,6 +2602,238 @@ mod tests {
                 "{channels} channels: {best:.1} µs per frame ({} bits on average), checksum {:016x}",
                 frames.iter().map(|f| f.1).sum::<usize>() / frames.len(),
                 checksum(&pcm)
+            );
+        }
+    }
+
+    // The Huffman lookup tables, against the binary search they replaced.
+
+    /// The seven tables: each `Vlc` with the codes the binary search ran on.
+    fn vlcs() -> Vec<(&'static str, &'static Vlc, Vec<(u32, u8, i32)>)> {
+        let Reference {
+            scale,
+            scale_rl,
+            coef,
+            vec4,
+            vec2,
+            vec1,
+        } = reference();
+        let [coef0, coef1] = coef;
+        let c = codes();
+        vec![
+            ("scale", &c.scale, scale),
+            ("scale_rl", &c.scale_rl, scale_rl),
+            ("coef[0]", &c.coef[0], coef0),
+            ("coef[1]", &c.coef[1], coef1),
+            ("vec4", &c.vec4, vec4),
+            ("vec2", &c.vec2, vec2),
+            ("vec1", &c.vec1, vec1),
+        ]
+    }
+
+    /// What `Vlc::read` did before the lookup tables, on the 32 bits read a
+    /// byte at a time as they were: a binary search for the last code that
+    /// is at most them. Gives the symbol and the bit after the code.
+    fn read_by_search(codes: &[(u32, u8, i32)], bits: &mut Bits) -> (i32, usize) {
+        let v = bits.peek32_by_bytes();
+        let i = codes.partition_point(|c| c.0 <= v) - 1;
+        let (_, len, symbol) = codes[i];
+        bits.pos += len as usize;
+        (symbol, bits.pos)
+    }
+
+    /// Every prefix of every table. A code is at most 22 bits, so the first
+    /// bits of a word decide what it decodes to: each of the 2^longest is
+    /// tried, over noise, at every bit of a byte, and the lookup tables
+    /// give the binary search's symbol and length.
+    #[test]
+    fn vlc_tables_match_the_binary_search_on_every_prefix() {
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        for (name, vlc, codes) in vlcs() {
+            let longest = u32::from(codes.iter().map(|c| c.1).max().unwrap());
+            let mut data = [0u8; 8];
+            for prefix in 0..1u64 << longest {
+                let word = prefix << (32 - longest) | noise.next() & ((1 << (32 - longest)) - 1);
+                let at = (prefix & 7) as usize;
+                // The word from bit `at` on.
+                data.copy_from_slice(&(word << (32 - at as u64)).to_be_bytes());
+                let mut expected = Bits {
+                    data: &data,
+                    pos: at,
+                    end: 64,
+                };
+                let mut actual = Bits {
+                    data: &data,
+                    pos: at,
+                    end: 64,
+                };
+                let (symbol, pos) = read_by_search(&codes, &mut expected);
+                assert_eq!(
+                    vlc.read(&mut actual),
+                    symbol,
+                    "{name}, word {word:032b}, bit {at}"
+                );
+                assert_eq!(actual.pos, pos, "{name}, word {word:032b}, bit {at}");
+            }
+        }
+    }
+
+    /// Noise read at every bit up to past its end, where the zeros past the
+    /// data complete the word: the same symbols and lengths as the binary
+    /// search.
+    #[test]
+    fn vlc_tables_match_the_binary_search_on_noise() {
+        let mut noise = Noise(0xd1b5_4a32_d192_ed03);
+        for (name, vlc, codes) in vlcs() {
+            for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 64, 2048] {
+                let data = noise.bytes(len, 0);
+                for pos in 0..len * 8 + 40 {
+                    let mut expected = Bits {
+                        data: &data,
+                        pos,
+                        end: len * 8,
+                    };
+                    let mut actual = Bits {
+                        data: &data,
+                        pos,
+                        end: len * 8,
+                    };
+                    assert_eq!(
+                        (vlc.read(&mut actual), actual.pos),
+                        read_by_search(&codes, &mut expected),
+                        "{name}, {} bytes, bit {pos}",
+                        data.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The 8-byte load of `peek32` gives what the five single bytes do, at
+    /// every bit of data of many lengths and up to past the end.
+    #[test]
+    fn peek32_loads_eight_bytes_like_five() {
+        let mut noise = Noise(0x6a09_e667_f3bc_c908);
+        for len in 0..24 {
+            let data = noise.bytes(len, 0);
+            for pos in 0..len * 8 + 40 {
+                let bits = Bits {
+                    data: &data,
+                    pos,
+                    end: len * 8,
+                };
+                assert_eq!(
+                    bits.peek32(),
+                    bits.peek32_by_bytes(),
+                    "{} bytes, bit {pos}",
+                    data.len()
+                );
+            }
+        }
+        let data = noise.bytes(64, 0);
+        for pos in [data.len() * 8 + 100, usize::MAX / 2, usize::MAX - 64] {
+            let bits = Bits {
+                data: &data,
+                pos,
+                end: 0,
+            };
+            assert_eq!(bits.peek32(), 0);
+        }
+    }
+
+    /// The tables' shapes: the primary width is the one leaving the fewest
+    /// entries (the primary table counted twice: every symbol reads it), and
+    /// the seven tables take 63 KB of 4-byte entries, 19 KB of them the
+    /// primary tables.
+    #[test]
+    fn vlc_tables_are_as_small_as_designed() {
+        let shapes: Vec<(&str, usize, usize)> = vlcs()
+            .iter()
+            .map(|&(name, vlc, ref codes)| {
+                let cost = |bits: u32| entry_count(codes, bits) + (1usize << bits);
+                let longest = u32::from(codes.iter().map(|c| c.1).max().unwrap());
+                assert!(
+                    (1..=longest).all(|bits| cost(vlc.bits) <= cost(bits)),
+                    "{name}: primary width {}",
+                    vlc.bits
+                );
+                assert_eq!(vlc.table.len(), entry_count(codes, vlc.bits), "{name}");
+                (name, 1 << vlc.bits, vlc.table.len())
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                ("scale", 512, 1536),
+                ("scale_rl", 1024, 3264),
+                ("coef[0]", 1024, 3742),
+                ("coef[1]", 2048, 6520),
+                ("vec4", 128, 478),
+                ("vec2", 128, 334),
+                ("vec1", 64, 328),
+            ]
+        );
+    }
+
+    /// Release benchmark of a lookup per code over streams the codes fit,
+    /// the binary search the tables replace against the tables:
+    /// `cargo test --release -p victory-formats vlc_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn vlc_throughput() {
+        let mut noise = Noise(0xbb67_ae85_84ca_a73b);
+        let count = 4096;
+        for (name, vlc, codes) in vlcs() {
+            // A stream of `count` codes a source the code fits would send.
+            let mut w = Writer::new();
+            for _ in 0..count {
+                w.draw(&mut noise, &codes);
+            }
+            let (data, bits) = (w.bytes, w.bits);
+            let by_search = || {
+                let mut b = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: bits,
+                };
+                let mut sum = 0u64;
+                for _ in 0..count {
+                    sum = sum.wrapping_add(read_by_search(&codes, &mut b).0 as u64);
+                }
+                sum
+            };
+            let by_table = || {
+                let mut b = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: bits,
+                };
+                let mut sum = 0u64;
+                for _ in 0..count {
+                    sum = sum.wrapping_add(vlc.read(&mut b) as u64);
+                }
+                sum
+            };
+            assert_eq!(by_search(), by_table());
+            // The best of three rounds of reading the stream a hundred
+            // times, in nanoseconds per code.
+            fn time(read: &dyn Fn() -> u64, count: u32) -> f64 {
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    let mut sum = 0;
+                    for _ in 0..100 {
+                        sum ^= read();
+                    }
+                    std::hint::black_box(sum);
+                    best = best.min(started.elapsed().as_secs_f64() * 1e9 / f64::from(100 * count));
+                }
+                best
+            }
+            let (before, after) = (time(&by_search, count), time(&by_table, count));
+            println!(
+                "{name:8}: {before:5.1} ns a code by binary search, {after:4.1} ns by table, {:.1}x",
+                before / after
             );
         }
     }

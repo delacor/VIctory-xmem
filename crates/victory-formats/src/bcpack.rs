@@ -521,11 +521,19 @@ fn lanes_scalar(
 
 // AVX2.
 
+/// Whether `VICTORY_BCPACK_SCALAR=1` forces the scalar path.
+fn scalar_forced_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 /// Whether the AVX2 paths (the lane schedule, the block packing) run on this
-/// CPU.
+/// CPU. `VICTORY_BCPACK_SCALAR=1` forces the scalar path for debugging.
 fn accelerated() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
+        if scalar_forced_from(std::env::var_os("VICTORY_BCPACK_SCALAR").as_deref()) {
+            return false;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             std::arch::is_x86_feature_detected!("avx2")
@@ -3867,5 +3875,14 @@ mod tests {
             let ok = (ix.bits[1] != 0 || unused) && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
+    }
+
+    #[test]
+    fn bcpack_scalar_switch_parses_1_only() {
+        use std::ffi::OsStr;
+        assert!(!scalar_forced_from(None));
+        assert!(!scalar_forced_from(Some(OsStr::new(""))));
+        assert!(!scalar_forced_from(Some(OsStr::new("0"))));
+        assert!(scalar_forced_from(Some(OsStr::new("1"))));
     }
 }

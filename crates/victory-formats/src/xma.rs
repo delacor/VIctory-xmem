@@ -259,11 +259,13 @@ impl Bits<'_> {
 /// One entry of a [`Vlc`]'s lookup table.
 #[derive(Clone, Copy)]
 struct Entry {
-    /// A code's symbol, or the index of the first entry of a sub-table.
-    value: u16,
-    /// A code's length, 0 where the primary table holds a sub-table.
+    /// A code's symbol (stored as `i32 as u32`), or the index of the first
+    /// entry of a sub-table.
+    value: u32,
+    /// A code's length, 0 where the primary table holds a sub-table (or an
+    /// unpopulated slot in an incomplete table).
     len: u8,
-    /// A sub-table's width in bits, 0 for a code.
+    /// A sub-table's width in bits, 0 for a code or an empty slot.
     bits: u8,
 }
 
@@ -310,13 +312,19 @@ impl Vlc {
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
         let mut e = self.table[(v >> (32 - self.bits)) as usize];
-        if e.len == 0 {
+        if e.len == 0 && e.bits > 0 {
             let shift = 32 - self.bits - u32::from(e.bits);
             let index = (v >> shift) & ((1 << e.bits) - 1);
-            e = self.table[usize::from(e.value) + index as usize];
+            e = self.table[e.value as usize + index as usize];
+        }
+        if e.len == 0 {
+            // Incomplete or corrupt table entry: force overread so the frame
+            // loop cannot spin with zero bit progress.
+            bits.pos = bits.end.saturating_add(1);
+            return 0;
         }
         bits.pos += usize::from(e.len);
-        i32::from(e.value as i16)
+        e.value as i32
     }
 }
 
@@ -357,7 +365,7 @@ fn lookup_table(codes: &[(u32, u8, i32)], bits: u32) -> Vec<Entry> {
     // The index of the last code that is at most `v`.
     let answer = |v: u64| codes.partition_point(|c| u64::from(c.0) <= v) - 1;
     let entry = |i: usize| Entry {
-        value: codes[i].2 as u16,
+        value: codes[i].2 as u32,
         len: codes[i].1,
         bits: 0,
     };
@@ -379,12 +387,9 @@ fn lookup_table(codes: &[(u32, u8, i32)], bits: u32) -> Vec<Entry> {
             }
         };
         let at = table.len();
-        debug_assert!(
-            at + (1usize << sub_width) <= 1 << 16,
-            "sub-table index overflows u16"
-        );
+        let base = u32::try_from(at).expect("sub-table index overflows u32");
         table[index] = Entry {
-            value: at as u16,
+            value: base,
             len: 0,
             bits: sub_width as u8,
         };
@@ -2836,5 +2841,44 @@ mod tests {
                 before / after
             );
         }
+    }
+
+    #[test]
+    fn empty_entry_marks_overread_instead_of_spinning() {
+        // Primary EMPTY entry (len = 0, bits = 0).
+        let primary_empty = Vlc {
+            table: vec![Entry::EMPTY; 2],
+            bits: 1,
+        };
+        let data = [0u8; 8];
+        let mut bits = Bits {
+            data: &data,
+            pos: 0,
+            end: 64,
+        };
+        assert_eq!(primary_empty.read(&mut bits), 0);
+        assert!(bits.overread());
+
+        // Sub-table EMPTY entry (primary points to a sub-table holding EMPTY).
+        let sub_empty = Vlc {
+            table: vec![
+                Entry {
+                    value: 2,
+                    len: 0,
+                    bits: 1,
+                },
+                Entry::EMPTY,
+                Entry::EMPTY,
+                Entry::EMPTY,
+            ],
+            bits: 1,
+        };
+        let mut bits = Bits {
+            data: &data,
+            pos: 0,
+            end: 64,
+        };
+        assert_eq!(sub_empty.read(&mut bits), 0);
+        assert!(bits.overread());
     }
 }

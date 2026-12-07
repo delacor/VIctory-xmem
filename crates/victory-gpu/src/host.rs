@@ -4664,6 +4664,13 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
+        let omit_empty = parts.is_empty();
+        #[cfg(test)]
+        let omit_empty = omit_empty && DR18_OMIT_EMPTY.get();
+        #[cfg(any(test, feature = "diagnostics"))]
+        let mut empty_bodies = 0usize;
+        #[cfg(any(test, feature = "diagnostics"))]
+        let mut omitted_bodies = 0usize;
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
@@ -4683,8 +4690,27 @@ impl Host {
                     }
                 }
             }
-            lists.push(list.list.cast().ok());
+            let empty = list.list.closed_empty();
+            #[cfg(any(test, feature = "diagnostics"))]
+            { empty_bodies += usize::from(empty); }
+            if !omit_empty || !empty {
+                lists.push(list.list.submission_list());
+            } else {
+                #[cfg(any(test, feature = "diagnostics"))]
+                { omitted_bodies += 1; }
+            }
         }
+        // Preserve the original queue submission boundary, even when every
+        // body was empty. Deferred work/preludes above still run in order.
+        if lists.is_empty() && let Some(first) = runs.first() {
+            lists.push(first.list.submission_list());
+            #[cfg(any(test, feature = "diagnostics"))]
+            { omitted_bodies = omitted_bodies.saturating_sub(1); }
+        }
+        #[cfg(feature = "diagnostics")]
+        rec::empty_census(runs.len(), empty_bodies, omitted_bodies);
+        #[cfg(test)]
+        DR18_BODY_CENSUS.set((runs.len(), empty_bodies, omitted_bodies));
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
@@ -5182,7 +5208,7 @@ impl HostList {
         self.card_budget_out();
         self.take_coming();
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = self.list.close_recording() {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -5280,7 +5306,7 @@ impl HostList {
         // SAFETY: the list is not executing.
         let reset = unsafe {
             (if fresh { Ok(()) } else { allocator.0.Reset() })
-                .and_then(|()| self.list.Reset(&allocator.0, None))
+                .and_then(|()| self.list.reset_recording(&allocator.0))
         };
         drop(allocator);
         if let Err(e) = reset {
@@ -10483,4 +10509,10 @@ fn long_frame() {
             );
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR18_OMIT_EMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static DR18_BODY_CENSUS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
 }

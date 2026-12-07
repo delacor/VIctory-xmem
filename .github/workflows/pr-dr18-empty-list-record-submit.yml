@@ -1,7 +1,7 @@
-name: PR DR28 active Close strict qualification
+name: PR DR29 singleton inline native submission
 on:
   push:
-    branches: ['pr/dr28-empty-close-20261207']
+    branches: ['pr/dr29-empty-inline-submit-20261207']
 permissions:
   contents: read
 jobs:

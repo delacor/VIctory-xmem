@@ -1,7 +1,7 @@
 name: PR DR36 initialized-prefix submission qualification
 on:
   push:
-    branches: ['pr/dr36-empty-init-on-push-20261207']
+    branches: ['pr/dr38-empty-single-inline-20261207']
 permissions:
   contents: read
 jobs:

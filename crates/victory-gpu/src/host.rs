@@ -10516,3 +10516,141 @@ thread_local! {
     static DR18_OMIT_EMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static DR18_BODY_CENSUS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
 }
+
+#[cfg(test)]
+#[test]
+fn dr18_empty_native_submission() {
+    use std::{hint::black_box,time::Instant,sync::Arc};
+    use std::sync::atomic::AtomicUsize;
+    let host=host().expect("WARP host");
+    let _turn=crate::indirect::tests::warp_turn();
+    let (a,ap)=host.shared_buffer(65536).expect("producer");
+    let (b,bp)=host.shared_buffer(65536).expect("middle");
+    let (c,cp)=host.shared_buffer(65536).expect("consumer");
+    let (query,qp)=host.shared_buffer(65536).expect("query resolve");
+    let mut qh:Option<ID3D12QueryHeap>=None;
+    unsafe {
+        host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+        },&mut qh).unwrap();
+    }
+    let qh=qh.unwrap();
+    let pattern:Vec<u8>=(0..65536usize).map(|i|(i.wrapping_mul(7)^(i>>8)) as u8).collect();
+    unsafe {std::ptr::copy_nonoverlapping(pattern.as_ptr(),ap,pattern.len());}
+    let make=|n:usize| -> Vec<HostList> {
+        (0..n).map(|_|host.new_list().expect("native command list")).collect()
+    };
+    for candidate in [false,true] {
+        DR18_OMIT_EMPTY.set(candidate);
+        for (late,partitioned) in [(false,false),(true,false),(true,true)] {
+            let lists=make(9);
+            let steps=Arc::new(AtomicUsize::new(0));
+            let finished=Arc::new(AtomicUsize::new(0));
+            let mut bottom=Box::new(0u64);
+            unsafe {
+                std::ptr::write_bytes(bp,0,65536);
+                std::ptr::write_bytes(cp,0,65536);
+                qp.cast::<u64>().write(u64::MAX);
+                qp.cast::<u64>().add(1).write(u64::MAX);
+                lists[1].list.CopyBufferRegion(&b,0,&a,0,65536);
+                // Both direct and enhanced-interface access must be kept;
+                // this list contains only a global UAV barrier.
+                lists[3].list.barriers(&[crate::indirect::uav_barrier()]);
+                lists[5].list.CopyBufferRegion(&c,0,&b,0,65536);
+                lists[7].list.EndQuery(&qh,D3D12_QUERY_TYPE_TIMESTAMP,0);
+                lists[7].list.EndQuery(&qh,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                lists[7].list.ResolveQueryData(&qh,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&query,0);
+            }
+            for (i,seq) in [(0,0),(2,1),(4,2),(6,3),(8,4)] {
+                let steps=steps.clone();
+                lists[i].defer(move || { assert_eq!(steps.fetch_add(1,Ordering::SeqCst),seq); });
+            }
+            let done=finished.clone();
+            lists[8].after_gpu(move || {done.fetch_add(1,Ordering::SeqCst);});
+            lists[8].defer_write((&mut *bottom as *mut u64).cast(),crate::queue::Written::Value(0xaabbccdd),8);
+            for list in &lists {list.close();}
+            assert_eq!(lists.iter().map(|l|l.list.closed_empty()).collect::<Vec<_>>(),
+                [true,false,true,false,true,false,true,false,true]);
+            let old_fence=*host.submitted.lock().unwrap();
+            let old_number=STARTED.load(Ordering::Acquire);
+            if late {
+                let order=(0..lists.len()).collect();
+                let detached=lists.into_iter().map(crate::list::Detached::dr18_from_host).collect();
+                host.execute_parts(detached,order,if partitioned {&[3,6]} else {&[]});
+                settle_for_fence();
+            } else {
+                host.execute(&lists.iter().collect::<Vec<_>>());
+                // Repeated closed submission must not invalidate proof.
+                assert!(lists[0].list.closed_empty());
+                lists[0].reset();
+                unsafe {lists[0].list.barriers(&[crate::indirect::uav_barrier()]);}
+                lists[0].close();
+                assert!(!lists[0].list.closed_empty());
+                lists[0].reset();
+                lists[0].close();
+                assert!(lists[0].list.closed_empty());
+            }
+            let expected=if candidate && !partitioned {5}else{0};
+            assert_eq!(DR18_BODY_CENSUS.get(),(9,5,expected));
+            assert_eq!(*host.submitted.lock().unwrap(),old_fence+1);
+            assert!(unsafe{host.fence.GetCompletedValue()}>=old_fence+1);
+            assert!(FINISHED.load(Ordering::Acquire)>=old_number+1);
+            assert_eq!(steps.load(Ordering::SeqCst),5);
+            assert_eq!(finished.load(Ordering::SeqCst),1);
+            assert_eq!(*bottom,0xaabbccdd);
+            assert_eq!(unsafe{std::slice::from_raw_parts(cp,65536)},&pattern[..]);
+            let times=unsafe{std::slice::from_raw_parts(qp.cast::<u64>(),2)};
+            assert_ne!(times[0],u64::MAX);
+            assert_ne!(times[1],u64::MAX);
+            assert!(times[1]>=times[0]);
+            println!("DR18_EXACT candidate={candidate} late={late} partitioned={partitioned} omitted={expected}");
+        }
+        let lists=make(8);
+        let done=Arc::new(AtomicUsize::new(0));
+        for list in &lists {
+            let done=done.clone();
+            list.after_gpu(move || { done.fetch_add(1,Ordering::SeqCst); });
+            list.close();
+        }
+        let refs=lists.iter().collect::<Vec<_>>();
+        let before=*host.submitted.lock().unwrap();
+        host.execute(&refs);
+        assert_eq!(DR18_BODY_CENSUS.get(),(8,8,if candidate{7}else{0}));
+        assert_eq!(*host.submitted.lock().unwrap(),before+1);
+        assert_eq!(done.load(Ordering::SeqCst),8);
+        host.execute(&refs);
+        assert_eq!(done.load(Ordering::SeqCst),16);
+        assert_eq!(DR18_BODY_CENSUS.get(),(8,8,if candidate{7}else{0}));
+        println!("DR18_ALL_EMPTY exact candidate={candidate}");
+    }
+    // Same closed recording in both arms: the measurement covers the
+    // complete Host::execute path, queue submission and completed fence.
+    for (case,n,empty) in [("single",1,0),("nonempty",32,0),("mixed",64,48),("empty",64,64)] {
+        let lists=make(n);
+        for (i,list) in lists.iter().enumerate() {
+            if i>=empty {
+                unsafe {list.list.barriers(&[crate::indirect::uav_barrier()]);}
+            }
+            list.close();
+        }
+        let refs=lists.iter().collect::<Vec<_>>();
+        let run=|candidate:bool| {
+            DR18_OMIT_EMPTY.set(candidate);
+            let began=Instant::now();
+            for _ in 0..4 {host.execute(black_box(&refs));}
+            let ns=began.elapsed().as_nanos();
+            let removed=if candidate {empty.min(n-1)}else{0};
+            assert_eq!(DR18_BODY_CENSUS.get(),(n,empty,removed));
+            (ns,removed)
+        };
+        for candidate in [false,true] {run(candidate);}
+        for block in 0..8 {
+            for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                let (ns,removed)=run(candidate);
+                println!("DR18_SUBMIT case={case} block={block} candidate={candidate} ns={ns} bodies={n} empty={empty} omitted={removed}");
+            }
+        }
+    }
+    DR18_OMIT_EMPTY.set(true);
+    unsafe {assert!(host.device.GetDeviceRemovedReason().is_ok());}
+}

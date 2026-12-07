@@ -4542,6 +4542,35 @@ impl Host {
         parts: &[usize],
         late: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let inline = runs.len() <= 32 && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
+        #[cfg(test)]
+        let inline = inline && DR18_OMIT_EMPTY.get();
+        if inline && runs.len() <= 1 {
+            let mut storage = [None, None];
+            self.submit_with_storage(runs,parts,late,&mut storage)
+        } else if inline {
+            self.submit_inline_batch(runs,parts,late)
+        } else {
+            self.submit_with_storage(runs,parts,late,&mut [])
+        }
+    }
+
+    // Keep the 64-slot frame out of the singleton and heap paths.
+    #[inline(never)]
+    fn submit_inline_batch<'a>(&'a self,runs:&[&HostList],parts:&[usize],late:bool)
+        -> Option<(std::sync::MutexGuard<'a,u64>,Sent)> {
+        let mut storage:[Option<ID3D12CommandList>;64]=std::array::from_fn(|_|None);
+        self.submit_with_storage(runs,parts,late,&mut storage)
+    }
+
+    #[inline(never)]
+    fn submit_with_storage<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        storage: &mut [Option<ID3D12CommandList>],
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -4624,10 +4653,7 @@ impl Host {
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         // Up to 32 synchronous bodies plus their possible preludes fit inline.
         // Preserve the original Vec for late, partitioned and diagnostic paths.
-        let inline = runs.len() <= 32 && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
-        #[cfg(test)]
-        let inline = inline && DR18_OMIT_EMPTY.get();
-        let mut lists = SubmissionLists::new(inline, 2 * runs.len());
+        let mut lists = SubmissionLists::new(storage, 2 * runs.len());
         // Only partition cuts consume native list offsets. The ordinary
         // unpartitioned path needs neither the allocation nor the writes.
         let track_firsts = !parts.is_empty();
@@ -10777,25 +10803,19 @@ fn pr_empty_list_record_submit_paired() {
     DR18_RECORD_LEGACY.set(false);
 }
 
-enum SubmissionLists {
-    Single { entries: [Option<ID3D12CommandList>; 2], len: usize },
-    Inline { entries: [Option<ID3D12CommandList>; 64], len: usize },
+enum SubmissionLists<'a> {
+    Inline { entries: &'a mut [Option<ID3D12CommandList>], len: usize },
     Heap(Vec<Option<ID3D12CommandList>>),
 }
-impl SubmissionLists {
+impl<'a> SubmissionLists<'a> {
     #[inline]
-    fn new(inline: bool, capacity: usize) -> Self {
-        if inline && capacity <= 2 { Self::Single { entries: [None, None], len: 0 } }
-        else if inline { Self::Inline { entries: std::array::from_fn(|_|None), len: 0 } }
-        else { Self::Heap(Vec::with_capacity(capacity)) }
+    fn new(storage: &'a mut [Option<ID3D12CommandList>],capacity:usize) -> Self {
+        if storage.is_empty() { Self::Heap(Vec::with_capacity(capacity)) }
+        else { Self::Inline {entries:storage,len:0} }
     }
     #[inline]
     fn push(&mut self, value: Option<ID3D12CommandList>) {
         match self {
-            Self::Single { entries, len } if *len < entries.len() => {
-                entries[*len] = value;
-                *len += 1;
-            }
             Self::Inline { entries, len } if *len < entries.len() => {
                 entries[*len] = value;
                 *len += 1;
@@ -10819,18 +10839,16 @@ impl SubmissionLists {
     fn into_vec(self) -> Vec<Option<ID3D12CommandList>> {
         match self {
             Self::Heap(values) => values,
-            Self::Single { entries, len } => entries.into_iter().take(len).collect(),
-            Self::Inline { entries, len } => entries.into_iter().take(len).collect(),
+            Self::Inline { entries, len } => entries[..len].iter_mut().map(Option::take).collect(),
         }
     }
 }
-impl std::ops::Deref for SubmissionLists {
+impl std::ops::Deref for SubmissionLists<'_> {
     type Target = [Option<ID3D12CommandList>];
     #[inline]
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Heap(values) => values,
-            Self::Single { entries, len } => &entries[..*len],
             Self::Inline { entries, len } => &entries[..*len],
         }
     }
@@ -10843,13 +10861,15 @@ fn dr18_empty_native_submission_inline_storage() {
     let list = host.new_list().unwrap();
     list.close();
     let body = list.list.submission_list().unwrap();
-    let mut single = SubmissionLists::new(true, 2);
+    let mut short_storage=[None,None];
+    let mut single = SubmissionLists::new(&mut short_storage, 2);
     for _ in 0..2 { single.push(Some(body.clone())); }
-    assert!(matches!(&single, SubmissionLists::Single { len: 2, .. }));
+    assert!(matches!(&single, SubmissionLists::Inline { len: 2, .. }));
     single.push(Some(body.clone()));
     assert_eq!(single.len(), 3);
     assert!(single.into_vec().iter().all(Option::is_some));
-    let mut inline = SubmissionLists::new(true, 64);
+    let mut batch_storage:[Option<ID3D12CommandList>;64]=std::array::from_fn(|_|None);
+    let mut inline = SubmissionLists::new(&mut batch_storage, 64);
     for _ in 0..64 {inline.push(Some(body.clone()));}
     assert_eq!(inline.len(),64);
     inline.push(Some(body));

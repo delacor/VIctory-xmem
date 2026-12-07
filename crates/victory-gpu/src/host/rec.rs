@@ -118,8 +118,16 @@ impl Rec {
     }
 
     pub(crate) fn submission_list(&self) -> Option<ID3D12CommandList> {
-        use windows::core::Interface;
-        self.list.cast().ok()
+        #[cfg(test)]
+        if !super::DR18_OMIT_EMPTY.get() {
+            use windows::core::Interface;
+            return self.list.cast().ok();
+        }
+        // GraphicsCommandList inherits CommandList. The generated interface
+        // hierarchy provides a borrowed base interface; no QueryInterface
+        // is needed for every active native body.
+        let base: &ID3D12CommandList = &self.list;
+        Some(base.clone())
     }
 
     /// What is held goes to the list, in one call.

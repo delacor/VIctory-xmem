@@ -1,7 +1,7 @@
-name: PR DR32 bounded singleton and batch qualification
+name: PR DR33 borrowed bounded storage qualification
 on:
   push:
-    branches: ['pr/dr32-empty-single-storage-20261207']
+    branches: ['pr/dr33-empty-borrowed-storage-20261207']
 permissions:
   contents: read
 jobs:

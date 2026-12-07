@@ -1,7 +1,7 @@
 name: PR DR28 active Close strict qualification
 on:
   push:
-    branches: ['prc/dr18-empty-list-native-base-20261207']
+    branches: ['pr/dr28-empty-close-20261207']
 permissions:
   contents: read
 jobs:
@@ -12,6 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - shell: bash
         run: |
           set -euo pipefail

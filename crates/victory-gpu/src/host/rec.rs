@@ -11,7 +11,7 @@
 //! its upload followed by the next texture's aliasing).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -28,10 +28,14 @@ unsafe impl Send for Held {}
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+const ACCESSED: u8 = 1;
+const HELD: u8 = 2;
+const CLOSED_EMPTY: u8 = 4;
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
-    any: AtomicBool,
+    state: AtomicU8,
     held: Mutex<Held>,
 }
 
@@ -40,7 +44,7 @@ impl Rec {
         Self {
             list,
             precise: std::sync::OnceLock::new(),
-            any: AtomicBool::new(false),
+            state: AtomicU8::new(0),
             held: Mutex::new(Held(Vec::new())),
         }
     }
@@ -57,9 +61,7 @@ impl Rec {
                 }
             })
             .as_ref()?;
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
+        self.access();
         Some(list)
     }
 
@@ -72,9 +74,7 @@ impl Rec {
             return;
         }
         // (What was held while it was on goes first.)
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
+        self.access();
         // SAFETY: the caller's.
         unsafe { self.list.ResourceBarrier(barriers) };
         // A resource whose state changes again: what is held goes first, so
@@ -83,15 +83,50 @@ impl Rec {
         // through them (their pointers are borrowed, `ManuallyDrop`).
     }
 
+    // A native interface exposure is conservative evidence of possible work.
+    // The usual nonempty recording path only loads the existing state.
+    #[inline]
+    fn access(&self) {
+        let state = self.state.load(Relaxed);
+        if state != ACCESSED {
+            if state & HELD != 0 { self.flush(); }
+            self.state.fetch_or(ACCESSED, Relaxed);
+        }
+    }
+
+    pub(crate) fn closed_empty(&self) -> bool {
+        self.state.load(Relaxed) == CLOSED_EMPTY
+    }
+
+    // Close/Reset themselves are not work recorded into the list.
+    pub(crate) fn close_recording(&self) -> windows::core::Result<()> {
+        if self.state.load(Relaxed) & HELD != 0 { self.flush(); }
+        unsafe { self.list.Close()?; }
+        let _ = self.state.compare_exchange(0, CLOSED_EMPTY, Relaxed, Relaxed);
+        Ok(())
+    }
+
+    pub(crate) unsafe fn reset_recording(&self, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
+        unsafe { self.list.Reset(allocator, None)?; }
+        self.state.store(0, Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn submission_list(&self) -> Option<ID3D12CommandList> {
+        use windows::core::Interface;
+        self.list.cast().ok()
+    }
+
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        self.any.store(false, Relaxed);
+        self.state.fetch_and(!HELD, Relaxed);
         if held.0.is_empty() {
             return;
         }
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
+        self.state.fetch_or(ACCESSED, Relaxed);
         unsafe { self.list.ResourceBarrier(&held.0) };
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
@@ -103,9 +138,7 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
+        self.access();
         &self.list
     }
 }

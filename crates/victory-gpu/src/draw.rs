@@ -35,6 +35,7 @@ pub(crate) struct TablePlan {
     native_sources:Vec<NativeTableSource>,
     native_bindings:Vec<NativeBinding>,
     native_user_slots:Vec<Option<usize>>,
+    mixed_snapshot:Option<u8>,
 }
 
 // Compiled once with the translated shader. Dynamic words are still resolved
@@ -55,6 +56,13 @@ struct NativeTableSource {
     kinds:Vec<(u32,ResourceType)>,
 }
 
+struct MixedNativeSnapshot<'a> {
+    group:&'a TableGroup,
+    table:u64,
+    source:u64,
+    offset:u32,
+}
+
 struct TableGroup {
     slot: u8,
     has_cbv: bool,
@@ -67,6 +75,8 @@ struct TableGroup {
 }
 
 impl TablePlan {
+    pub(crate) fn with_mixed_snapshot(mut self,slot:Option<u8>)->Self {self.mixed_snapshot=slot;self}
+
     pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
         let mut slots: Vec<_> = used
             .iter()
@@ -113,7 +123,7 @@ impl TablePlan {
                 .map(|&(k, _)| k)
                 .collect();
         }
-        Self { groups,native_sources:Vec::new(),native_bindings:Vec::new(),native_user_slots:Vec::new() }
+        Self { groups,native_sources:Vec::new(),native_bindings:Vec::new(),native_user_slots:Vec::new(),mixed_snapshot:None }
     }
 
     pub(crate) fn with_native_sources(mut self, used: &[UsedResource],
@@ -2284,18 +2294,72 @@ impl State {
         Some(bindings)
     }
 
+    // The full generic group and native views use the exact same captured
+    // CPU records. A warm baseline scan keeps its original semantics.
+    fn native_mixed_bindings<'a>(&self,list:&HostList,baseline:&'a HostPipeline,variant:&HostPipeline)
+        ->Option<(Vec<u32>,MixedNativeSnapshot<'a>)>
+    {
+        use victory_shader::emit::{RECORDS_SPACE,USER_NATIVE_RAW_SRV};
+        const REACH:u64=0xE000_0000;
+        let [base]=baseline.stages.as_slice() else{return None;};
+        let [stage]=variant.stages.as_slice() else{return None;};
+        let translated=stage.translated();
+        let slot=translated.tables.mixed_snapshot?;
+        let original=base.translated();
+        let group=original.tables.groups.iter().find(|g|g.slot==slot)?;
+        if !group.indexed.is_empty()||!group.uavs.is_empty()||group.max_dword>=256{return None;}
+        let Root::Table(table)=*self.roots_ref(true).get(usize::from(slot))? else{return None;};
+        let heap=self.heap_of(table)?;
+        let records=group.max_dword/8+1;
+        let bytes=records as usize*32;
+        if table%32!=0||heap.samplers()||u64::from(heap.index(table)?)+u64::from(records)>u64::from(heap.count()){return None;}
+        if !crate::um::cpu_ask(table,bytes as u64,"record table") &&
+            table.checked_sub(u64::from(RECORDS_SPACE)).and_then(|at|at.checked_add(bytes as u64)).is_some_and(|end|end<=REACH){return None;}
+        let key=(table,std::ptr::from_ref(group) as usize,original.stores,0);
+        if self.scanned.get(&key).is_some_and(|&(epoch,_,_)|epoch==list.epoch()){return None;}
+        let mut snapshot=vec![0u8;bytes];
+        if !crate::host::read_into(table as *const u8,&mut snapshot){return None;}
+        let mut requests=Vec::new();
+        for binding in &translated.tables.native_bindings {
+            if binding.slot!=slot||binding.root!=RootType::Other(USER_NATIVE_RAW_SRV)||binding.dynamic.is_some()
+                ||binding.word%8!=0||binding.word>group.max_dword{return None;}
+            let offset=(binding.word as usize).checked_mul(4)?;
+            if offset.checked_add(32)?>bytes{return None;}
+            requests.push((snapshot.as_ptr() as u64+offset as u64,binding.kind?));
+        }
+        if requests.is_empty()||requests.len()>8{return None;}
+        let prepared=requests.iter().map(|&(at,kind)|crate::records::native_raw_snapshot(at,kind)).collect::<Option<Vec<_>>>()?;
+        let keys=crate::records::native_raw_key(&prepared)?;
+        let lease=crate::records::native_raw_publish(&prepared)?;
+        if !requests.iter().zip(&keys).all(|(&(at,kind),key)|crate::records::native_raw_proof(at,kind).as_ref()==Some(key)){return None;}
+        let indices=(0..requests.len()).map(|i|lease.index().checked_add(i as u32)).collect::<Option<Vec<_>>>()?;
+        // Reserve the legacy GPU-visible snapshot only after the entire raw
+        // lease is proven. All earlier failures drop the uncommitted lease.
+        let source=crate::records::aside(bytes)? as u64;
+        let offset=u32::try_from(source.checked_sub(u64::from(RECORDS_SPACE))?).ok()?;
+        unsafe{std::ptr::copy_nonoverlapping(snapshot.as_ptr(),source as *mut u8,bytes);}
+        list.retain_mixed_native_lease(lease);
+        Some((indices,MixedNativeSnapshot{group,table,source,offset}))
+    }
+
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
         native: &[u32]) -> bool
     {
+        self.bind_native_with_snapshot(list,p,compute,native,None)
+    }
+
+    fn bind_native_with_snapshot(&mut self,list:&HostList,p:&HostPipeline,compute:bool,
+        native:&[u32],mixed:Option<&MixedNativeSnapshot<'_>>)->bool
+    {
         if p.stages.len()==1 && p.stages[0].constant_payload.is_some() {
-            self.bind_native_payload::<true>(list,p,compute,native)
+            self.bind_native_payload::<true>(list,p,compute,native,mixed)
         }else{
-            self.bind_native_payload::<false>(list,p,compute,native)
+            self.bind_native_payload::<false>(list,p,compute,native,mixed)
         }
     }
 
     fn bind_native_payload<const ADMITTED:bool>(&mut self,list:&HostList,p:&HostPipeline,
-        compute:bool,native:&[u32])->bool
+        compute:bool,native:&[u32],mixed:Option<&MixedNativeSnapshot<'_>>)->bool
     {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -2385,7 +2449,7 @@ impl State {
             native_base+=t.tables.native_bindings.len();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
-            let made = self.record_tables(list, canon, &t.tables, compute);
+            let made = self.record_tables_with_snapshot(list, canon, &t.tables, compute,mixed);
             WRITE_PAGES.set(false);
             #[cfg(feature = "diagnostics")]
             {
@@ -3007,10 +3071,21 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        self.record_tables_with_snapshot(list,c,plan,compute,None)
+    }
+
+    fn record_tables_with_snapshot(
+        &mut self,list:&HostList,c:&'static crate::records::Canon,
+        plan:&TablePlan,compute:bool,mixed:Option<&MixedNativeSnapshot<'_>>
+    )->Few<(u8,u32),16> {
         const REACH: u64 = 0xE000_0000;
         let space = u64::from(victory_shader::emit::RECORDS_SPACE);
         let mut made = Few::default();
         for group in &plan.groups {
+            if let Some(snapshot)=mixed.filter(|s|s.group.slot==group.slot) {
+                made.push((group.slot,self.scan(list,c,snapshot.group,snapshot.table,snapshot.offset,false,compute,snapshot.source)));
+                continue;
+            }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot))
             else {
                 continue;
@@ -3025,7 +3100,7 @@ impl State {
                 if let Some(copy) = self.beside(list, table, group.max_dword / 8 + 1, &[]) {
                     made.push((
                         group.slot,
-                        self.scan(list, c, group, table, copy, false, compute),
+                        self.scan(list, c, group, table, copy, false, compute,table),
                     ));
                     continue;
                 }
@@ -3049,7 +3124,7 @@ impl State {
                 {
                     made.push((
                         group.slot,
-                        self.scan(list, c, group, table, copy, false, compute),
+                        self.scan(list, c, group, table, copy, false, compute,table),
                     ));
                     continue;
                 }
@@ -3063,7 +3138,7 @@ impl State {
             crate::um::heat(table, bytes);
             made.push((
                 group.slot,
-                self.scan(list, c, group, table, direct as u32, true, compute),
+                self.scan(list, c, group, table, direct as u32, true, compute,table),
             ));
         }
         made
@@ -3079,6 +3154,7 @@ impl State {
         direct: u32,
         is_direct: bool,
         compute: bool,
+        source:u64,
     ) -> u32 {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
         let tested = TESTED_DEPTH.get();
@@ -3129,7 +3205,7 @@ impl State {
                 .chain(picked.iter().map(|&k| (k, None)))
         });
         for (k, kind) in uavs.into_iter().flatten().chain(full.into_iter().flatten()) {
-            let at = table + u64::from(k) * 32;
+            let at = source + u64::from(k) * 32;
             let words = unsafe { (at as *const [u32; 4]).read_volatile() };
             if words[0] != crate::descriptor::VIEW_TAG {
                 continue;
@@ -3238,7 +3314,7 @@ impl State {
         let offset = if uncovered.is_empty() {
             direct
         } else {
-            self.beside(list, table, group.max_dword / 8 + 1, &uncovered)
+            self.beside(list, source, group.max_dword / 8 + 1, &uncovered)
                 .unwrap_or(direct)
         };
         if picked.is_empty()
@@ -4796,23 +4872,29 @@ impl State {
         crate::records::native_profile_end(started,"pipeline_variant",1,variant.is_some());
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
-        let alternate = variant
-            .and_then(|variant| self.native_raw_bindings(list, variant).map(|bindings| (variant, bindings)));
+        let alternate=variant.and_then(|variant| {
+            if variant.stages.first()?.translated().tables.mixed_snapshot.is_some() {
+                let (bindings,snapshot)=self.native_mixed_bindings(list,p,variant)?;
+                Some((variant,bindings,Some(snapshot)))
+            } else {
+                Some((variant,self.native_raw_bindings(list,variant)?,None))
+            }
+        });
         #[cfg(feature = "diagnostics")]
         if variant.is_some() {
             crate::records::native_profile_end(started,"guest_admission_and_prepare",
-                alternate.as_ref().map_or(0,|(_,v)|v.len()),alternate.is_some());
+                alternate.as_ref().map_or(0,|(_,v,_)|v.len()),alternate.is_some());
         }
         #[cfg(feature = "diagnostics")]
         let baseline_hash = p.stages.first().map(|stage| stage.shader.hash.as_str()).unwrap_or("");
-        let (p, native) = match &alternate {
-            Some((variant, bindings)) => (*variant, bindings.as_slice()),
-            None => (p, &[][..]),
+        let (p,native,mixed)=match &alternate {
+            Some((variant,bindings,snapshot))=>(*variant,bindings.as_slice(),snapshot.as_ref()),
+            None=>(p,&[][..],None),
         };
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
-        let bound = self.bind_native(list, p, true, native)
-            && (!self.planes_due(list) || self.bind_native(list, p, true, native));
+        let bound = self.bind_native_with_snapshot(list,p,true,native,mixed)
+            && (!self.planes_due(list)||self.bind_native_with_snapshot(list,p,true,native,mixed));
         #[cfg(feature = "diagnostics")]
         {
             crate::records::native_profile_end(started,

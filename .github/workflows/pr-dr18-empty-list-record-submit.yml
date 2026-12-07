@@ -1,7 +1,7 @@
-name: PR DR29 singleton inline native submission
+name: PR DR30 inline active batch qualification
 on:
   push:
-    branches: ['pr/dr29-empty-inline-submit-20261207']
+    branches: ['pr/dr30-empty-inline-batch-20261207']
 permissions:
   contents: read
 jobs:

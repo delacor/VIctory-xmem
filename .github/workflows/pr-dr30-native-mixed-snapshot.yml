@@ -1,7 +1,7 @@
-name: PR DR30 retained mixed table snapshot qualification
+name: PR DR32 mixed snapshot capture qualification
 on:
   push:
-    branches: ['pr/dr30-native-mixed-snapshot-20261207']
+    branches: ['pr/dr32-native-mixed-timing-20261207']
 permissions:
   contents: read
 jobs:
@@ -24,3 +24,34 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-gpu --release --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee cache.log
           test "$(grep -c DR14_RAW_INCREMENTAL_EXACT cache.log)" -eq 2
+
+  capture-timing:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_RECORD_RANGES: '1'
+      VICTORY_NATIVE_ABI_CACHE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr32_mixed_snapshot_capture_timing -- --nocapture --test-threads=1 | tee mixed.log
+          python - <<'PY'
+          import re,statistics
+          from collections import defaultdict
+          groups=defaultdict(list)
+          for c,p,b,a in re.findall(r"DR32_MIXED_CAPTURE count=(\d+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)",open("mixed.log").read()):
+              groups[int(c)].append((int(p),int(b),int(a)))
+          assert len(groups)==8 and all(sorted(p for p,_,_ in v)==list(range(16)) for v in groups.values()),groups
+          failed=[]
+          for c,v in sorted(groups.items()):
+              delta=statistics.median((a/b-1)*100 for _,b,a in v)
+              print(f"DR32_MIXED_GATE count={c} baseline_ns={statistics.median(b for _,b,_ in v)} candidate_ns={statistics.median(a for _,_,a in v)} pct={delta:+.6f}")
+              if delta>0: failed.append((c,delta))
+          assert not failed,failed
+          PY

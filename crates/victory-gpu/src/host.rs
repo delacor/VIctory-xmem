@@ -10622,6 +10622,57 @@ fn dr18_empty_native_submission() {
         assert_eq!(done.load(Ordering::SeqCst),16);
         assert_eq!(DR18_BODY_CENSUS.get(),(8,8,if candidate{7}else{0}));
         println!("DR18_ALL_EMPTY exact candidate={candidate}");
+
+        let texture=crate::resource::dr18_test_render_target();
+        let copy=crate::resource::host_copy(texture).expect("host render target");
+        let producer=host.new_list().unwrap();
+        producer.settle(&copy,4);
+        unsafe {
+            producer.list.ClearRenderTargetView(host.rtv(Some(&copy.texture),None),&[1.0,0.0,0.0,1.0],None);
+        }
+        producer.close();
+        host.execute(&[&producer]);
+        assert_eq!(copy.state.load(Ordering::Relaxed),4);
+        let prelude=host.new_list().unwrap();
+        prelude.settle(&copy,0x800);
+        prelude.close();
+        assert!(prelude.list.closed_empty());
+        let consumer=host.new_list().unwrap();
+        let readback=host.read_back_buffer(1024).unwrap();
+        let from=D3D12_TEXTURE_COPY_LOCATION {
+            pResource:unsafe{std::mem::transmute_copy(&copy.texture)},
+            Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0},
+        };
+        let to=D3D12_TEXTURE_COPY_LOCATION {
+            pResource:unsafe{std::mem::transmute_copy(&readback)},
+            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{
+                PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                    Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{
+                        Format:windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28),
+                        Width:4,Height:4,Depth:1,RowPitch:256,
+                    }
+                }
+            },
+        };
+        unsafe{consumer.list.CopyTextureRegion(&to,0,0,0,&from,None);}
+        consumer.close();
+        host.execute(&[&prelude,&consumer]);
+        assert_eq!(DR18_BODY_CENSUS.get(),(2,1,usize::from(candidate)));
+        assert_eq!(copy.state.load(Ordering::Relaxed),0x800);
+        unsafe{
+            let mut data=std::ptr::null_mut();
+            readback.Map(0,None,Some(&mut data)).unwrap();
+            for y in 0..4 {
+                for col in 0..4 {
+                    assert_eq!(data.cast::<u32>().add(y*64+col).read(),0xff0000ff);
+                }
+            }
+            readback.Unmap(0,None);
+        }
+        assert_eq!(crate::object::slot::<extern "system" fn(crate::object::This)->u32>(texture,0x10)(texture),0);
+        println!("DR18_PRELUDE exact candidate={candidate}");
     }
     // Same closed recording in both arms: the measurement covers the
     // complete Host::execute path, queue submission and completed fence.

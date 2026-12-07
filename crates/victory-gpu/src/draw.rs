@@ -56,6 +56,15 @@ struct NativeTableSource {
     kinds:Vec<(u32,ResourceType)>,
 }
 
+const MIXED_SNAPSHOT_MAX:usize=32*32;
+
+// Use caller-owned bounded storage; never retain its address in a lease.
+fn capture_mixed_snapshot(table:u64,bytes:usize,storage:&mut [u8;MIXED_SNAPSHOT_MAX])->Option<&[u8]> {
+    if bytes==0 || bytes%32!=0 {return None;}
+    let snapshot=storage.get_mut(..bytes)?;
+    crate::host::read_into(table as *const u8,snapshot).then_some(snapshot)
+}
+
 fn mixed_snapshot_record(snapshot:&[u8],word:u32)->Option<u64>{
     if word%8!=0{return None;}
     let offset=(word as usize).checked_mul(4)?;
@@ -87,6 +96,48 @@ fn dr30_mixed_snapshot_exact(){
     assert!(mixed_snapshot_record(&snapshot,1).is_none());
     assert!(mixed_snapshot_record(&snapshot,24).is_none());
     assert!(mixed_snapshot_record(&snapshot,u32::MAX).is_none());
+}
+
+#[test]
+fn dr32_mixed_snapshot_capture_timing() {
+    for count in [2usize,3,4,8,16,24,31,32] {
+        let bytes=count*32;
+        let original=(0..bytes).map(|i|(i.wrapping_mul(37)) as u8).collect::<Vec<_>>();
+        let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+        assert!(capture_mixed_snapshot(original.as_ptr() as u64,0,&mut storage).is_none());
+        assert!(capture_mixed_snapshot(original.as_ptr() as u64,MIXED_SNAPSHOT_MAX+32,&mut storage).is_none());
+        assert_eq!(capture_mixed_snapshot(original.as_ptr() as u64,bytes,&mut storage).unwrap(),original.as_slice());
+        let run=|stack:bool| {
+            let begin=std::time::Instant::now();
+            let mut checksum=0u32;
+            for _ in 0..2048 {
+                let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+                let mut heap=Vec::new();
+                let snapshot=if stack {
+                    capture_mixed_snapshot(std::hint::black_box(original.as_ptr() as u64),bytes,&mut storage).unwrap()
+                }else{
+                    heap.resize(bytes,0);
+                    assert!(crate::host::read_into(original.as_ptr(),&mut heap));
+                    heap.as_slice()
+                };
+                for i in [0,count-1] {
+                    let at=mixed_snapshot_record(snapshot,(i*8) as u32).unwrap();
+                    let word=unsafe{std::ptr::read_unaligned(at as *const u32)};
+                    checksum=checksum.wrapping_add(std::hint::black_box(word));
+                }
+                std::hint::black_box(snapshot);
+            }
+            (begin.elapsed().as_nanos(),checksum)
+        };
+        let expected=run(false).1;
+        assert_eq!(run(true).1,expected);
+        for pair in 0..16 {
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            assert_eq!(b.1,c.1);
+            println!("DR32_MIXED_CAPTURE count={count} pair={pair} baseline_ns={} candidate_ns={}",b.0,c.0);
+        }
+    }
 }
 
 struct MixedNativeSnapshot<'a> {
@@ -2350,13 +2401,13 @@ impl State {
             table.checked_sub(u64::from(RECORDS_SPACE)).and_then(|at|at.checked_add(bytes as u64)).is_some_and(|end|end<=REACH){return None;}
         let key=(table,std::ptr::from_ref(group) as usize,original.stores,0);
         if self.scanned.get(&key).is_some_and(|&(epoch,_,_)|epoch==list.epoch()){return None;}
-        let mut snapshot=vec![0u8;bytes];
-        if !crate::host::read_into(table as *const u8,&mut snapshot){return None;}
+        let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+        let snapshot=capture_mixed_snapshot(table,bytes,&mut storage)?;
         let mut requests=Vec::new();
         for binding in &translated.tables.native_bindings {
             if binding.slot!=slot||binding.root!=RootType::Other(USER_NATIVE_RAW_SRV)||binding.dynamic.is_some()
                 ||binding.word%8!=0||binding.word>group.max_dword{return None;}
-            requests.push((mixed_snapshot_record(&snapshot,binding.word)?,binding.kind?));
+            requests.push((mixed_snapshot_record(snapshot,binding.word)?,binding.kind?));
         }
         if requests.is_empty()||requests.len()>8{return None;}
         let prepared=requests.iter().map(|&(at,kind)|crate::records::native_raw_snapshot(at,kind)).collect::<Option<Vec<_>>>()?;

@@ -100,9 +100,14 @@ impl Rec {
 
     // Close/Reset themselves are not work recorded into the list.
     pub(crate) fn close_recording(&self) -> windows::core::Result<()> {
-        if self.state.load(Relaxed) & HELD != 0 { self.flush(); }
+        let state = self.state.load(Relaxed);
+        if state & HELD != 0 { self.flush(); }
         unsafe { self.list.Close()?; }
-        let _ = self.state.compare_exchange(0, CLOSED_EMPTY, Relaxed, Relaxed);
+        // Active recordings cannot be empty. Avoid a locked RMW on
+        // every ordinary Close; retain the exact atomic empty proof.
+        if state == 0 {
+            let _ = self.state.compare_exchange(0, CLOSED_EMPTY, Relaxed, Relaxed);
+        }
         Ok(())
     }
 

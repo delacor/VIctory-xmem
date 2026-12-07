@@ -4558,7 +4558,7 @@ impl Host {
     #[inline(never)]
     fn submit_inline_batch<'a>(&'a self,runs:&[&HostList],parts:&[usize],late:bool)
         -> Option<(std::sync::MutexGuard<'a,u64>,Sent)> {
-        let mut storage:[Option<ID3D12CommandList>;64]=std::array::from_fn(|_|None);
+        let mut storage=[const{std::mem::MaybeUninit::uninit()};64];
         self.submit_with_storage(runs,parts,late,&mut storage)
     }
 
@@ -4568,7 +4568,7 @@ impl Host {
         runs: &[&HostList],
         parts: &[usize],
         late: bool,
-        storage: &mut [Option<ID3D12CommandList>],
+        storage: &mut [std::mem::MaybeUninit<Option<ID3D12CommandList>>],
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = crate::clock::Instant::now();
@@ -10806,12 +10806,12 @@ fn pr_empty_list_record_submit_paired() {
 }
 
 enum SubmissionLists<'a> {
-    Inline { entries: &'a mut [Option<ID3D12CommandList>], len: usize },
+    Inline { entries: &'a mut [std::mem::MaybeUninit<Option<ID3D12CommandList>>], len: usize },
     Heap(Vec<Option<ID3D12CommandList>>),
 }
 impl<'a> SubmissionLists<'a> {
     #[inline]
-    fn new(storage: &'a mut [Option<ID3D12CommandList>],capacity:usize) -> Self {
+    fn new(storage: &'a mut [std::mem::MaybeUninit<Option<ID3D12CommandList>>],capacity:usize) -> Self {
         if storage.is_empty() { Self::Heap(Vec::with_capacity(capacity)) }
         else { Self::Inline {entries:storage,len:0} }
     }
@@ -10819,7 +10819,7 @@ impl<'a> SubmissionLists<'a> {
     fn push(&mut self, value: Option<ID3D12CommandList>) {
         match self {
             Self::Inline { entries, len } if *len < entries.len() => {
-                entries[*len] = value;
+                entries[*len].write(value);
                 *len += 1;
             }
             Self::Heap(values) => values.push(value),
@@ -10838,10 +10838,28 @@ impl<'a> SubmissionLists<'a> {
         values.insert(index, value);
         *self = Self::Heap(values);
     }
-    fn into_vec(self) -> Vec<Option<ID3D12CommandList>> {
-        match self {
-            Self::Heap(values) => values,
-            Self::Inline { entries, len } => entries[..len].iter_mut().map(Option::take).collect(),
+    fn into_vec(mut self) -> Vec<Option<ID3D12CommandList>> {
+        match &mut self {
+            Self::Heap(values) => std::mem::take(values),
+            Self::Inline { entries, len } => {
+                let mut values=Vec::with_capacity(*len);
+                // SAFETY: exactly the prefix is initialized; capacity is
+                // reserved before moving any owners out.
+                for entry in &entries[..*len] {
+                    values.push(unsafe{entry.assume_init_read()});
+                }
+                *len=0;
+                values
+            }
+        }
+    }
+}
+impl Drop for SubmissionLists<'_> {
+    fn drop(&mut self) {
+        if let Self::Inline {entries,len}=self {
+            // SAFETY: push initializes before advancing len; spill clears
+            // len after transferring every owner.
+            for entry in &mut entries[..*len] {unsafe{entry.assume_init_drop();}}
         }
     }
 }
@@ -10851,7 +10869,10 @@ impl std::ops::Deref for SubmissionLists<'_> {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Heap(values) => values,
-            Self::Inline { entries, len } => &entries[..*len],
+            Self::Inline { entries, len } => {
+                // SAFETY: only the initialized prefix is exposed.
+                unsafe{std::slice::from_raw_parts(entries.as_ptr().cast::<Option<ID3D12CommandList>>(),*len)}
+            },
         }
     }
 }
@@ -10863,14 +10884,14 @@ fn dr18_empty_native_submission_inline_storage() {
     let list = host.new_list().unwrap();
     list.close();
     let body = list.list.submission_list().unwrap();
-    let mut short_storage=[None,None];
+    let mut short_storage=[const{std::mem::MaybeUninit::uninit()};2];
     let mut single = SubmissionLists::new(&mut short_storage, 2);
     for _ in 0..2 { single.push(Some(body.clone())); }
     assert!(matches!(&single, SubmissionLists::Inline { len: 2, .. }));
     single.push(Some(body.clone()));
     assert_eq!(single.len(), 3);
     assert!(single.into_vec().iter().all(Option::is_some));
-    let mut batch_storage:[Option<ID3D12CommandList>;64]=std::array::from_fn(|_|None);
+    let mut batch_storage=[const{std::mem::MaybeUninit::uninit()};64];
     let mut inline = SubmissionLists::new(&mut batch_storage, 64);
     for _ in 0..64 {inline.push(Some(body.clone()));}
     assert_eq!(inline.len(),64);

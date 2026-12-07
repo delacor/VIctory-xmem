@@ -6473,6 +6473,10 @@ impl HostList {
         self.prepare_native_raw(&prepared)
     }
 
+    pub(crate) fn retain_mixed_native_lease(&self,lease:crate::records::NativeRawLease) {
+        self.deferred().native_raw.push(lease);
+    }
+
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<Vec<u32>> {
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();

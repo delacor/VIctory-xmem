@@ -56,6 +56,39 @@ struct NativeTableSource {
     kinds:Vec<(u32,ResourceType)>,
 }
 
+fn mixed_snapshot_record(snapshot:&[u8],word:u32)->Option<u64>{
+    if word%8!=0{return None;}
+    let offset=(word as usize).checked_mul(4)?;
+    snapshot.get(offset..offset.checked_add(32)?)?;
+    (snapshot.as_ptr() as u64).checked_add(offset as u64)
+}
+
+#[test]
+fn dr30_mixed_snapshot_exact(){
+    use victory_shader::emit::USER_NATIVE_RAW_SRV;
+    let srv=UsedResource {kind:ResourceType::Srv,root:RootType::Table,
+        table_offset_dwords:0,lower_bound:0,stride:0,dwords:8,user_data:0,slot:2};
+    let residual=UsedResource{table_offset_dwords:16,..srv};
+    let used=[srv,residual];
+    let entries=[(RootType::Other(USER_NATIVE_RAW_SRV),2,0),(RootType::Table,2,16)];
+    let plan=TablePlan::new(&used,&[]).with_native_sources(&used,entries.into_iter(),&[]).unwrap()
+        .with_mixed_snapshot(Some(2));
+    assert_eq!(plan.groups[0].entries.len(),2);
+    assert_eq!(plan.groups[0].max_dword,16);
+    assert_eq!(plan.native_bindings.len(),1);
+    assert_eq!(plan.mixed_snapshot,Some(2));
+    let mut original=[0u8;96];
+    original[0]=42;original[64]=73;
+    let snapshot=original;
+    original[0]=91;original[64]=99;
+    assert_eq!(unsafe{*(mixed_snapshot_record(&snapshot,0).unwrap() as *const u8)},42);
+    assert_eq!(unsafe{*(mixed_snapshot_record(&snapshot,16).unwrap() as *const u8)},73);
+    assert_ne!(original,snapshot);
+    assert!(mixed_snapshot_record(&snapshot,1).is_none());
+    assert!(mixed_snapshot_record(&snapshot,24).is_none());
+    assert!(mixed_snapshot_record(&snapshot,u32::MAX).is_none());
+}
+
 struct MixedNativeSnapshot<'a> {
     group:&'a TableGroup,
     table:u64,
@@ -2323,9 +2356,7 @@ impl State {
         for binding in &translated.tables.native_bindings {
             if binding.slot!=slot||binding.root!=RootType::Other(USER_NATIVE_RAW_SRV)||binding.dynamic.is_some()
                 ||binding.word%8!=0||binding.word>group.max_dword{return None;}
-            let offset=(binding.word as usize).checked_mul(4)?;
-            if offset.checked_add(32)?>bytes{return None;}
-            requests.push((snapshot.as_ptr() as u64+offset as u64,binding.kind?));
+            requests.push((mixed_snapshot_record(&snapshot,binding.word)?,binding.kind?));
         }
         if requests.is_empty()||requests.len()>8{return None;}
         let prepared=requests.iter().map(|&(at,kind)|crate::records::native_raw_snapshot(at,kind)).collect::<Option<Vec<_>>>()?;

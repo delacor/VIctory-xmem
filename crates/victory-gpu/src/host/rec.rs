@@ -143,8 +143,27 @@ impl std::ops::Deref for Rec {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+static EMPTY_CENSUS: [std::sync::atomic::AtomicU64;3] =
+    [const { std::sync::atomic::AtomicU64::new(0) };3];
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn empty_census(total: usize, empty: usize, omitted: usize) {
+    for (count, value) in EMPTY_CENSUS.iter().zip([total,empty,omitted]) {
+        count.fetch_add(value as u64, Relaxed);
+    }
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let [total,empty,omitted] = EMPTY_CENSUS.each_ref().map(|n| n.swap(0,Relaxed));
+        if total != 0 {
+            tracing::info!("native bodies/frame: {:.1} total, {:.1} proven empty, {:.1} omitted",
+                total as f64/frames,empty as f64/frames,omitted as f64/frames);
+        }
+    }
     let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
         tracing::info!("barrier calls per frame: {asked:.0} asked for, {made:.0} made of them");

@@ -1,0 +1,31 @@
+name: PR empty lists complete recording submission
+on:
+  push:
+    branches: ['prc/dr18-empty-list-record-submit-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_empty_list_record_submit_paired -- --ignored --nocapture --test-threads=1 | tee record.log
+          test "$(grep -c 'PR_EMPTY_RECORD case=' record.log)" = 64
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_EMPTY_RECORD case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('record.log').read())
+          bad=[]
+          for case in ('single','active','mixed','empty'):
+              p=[(int(b),int(c)) for k,_,b,c in rows if k==case]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_EMPTY_GATE case={case} pct={pct:.4f}')
+              if pct>0: bad.append((case,pct))
+          assert not bad,bad
+          PY

@@ -1,7 +1,7 @@
 name: PR empty lists complete recording submission
 on:
   push:
-    branches: ['prc/dr18-empty-list-active-close-20261207']
+    branches: ['prc/dr18-empty-list-native-base-20261207']
 permissions:
   contents: read
 jobs:

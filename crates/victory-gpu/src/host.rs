@@ -4542,13 +4542,12 @@ impl Host {
         parts: &[usize],
         late: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        let inline = runs.len() <= 32 && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
+        // A singleton cannot remove a native submission boundary.
+        // Leave it on the existing heap path in both arms.
+        let inline = (2..=32).contains(&runs.len()) && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
         #[cfg(test)]
         let inline = inline && DR18_OMIT_EMPTY.get();
-        if inline && runs.len() <= 1 {
-            let mut storage = [None, None];
-            self.submit_with_storage(runs,parts,late,&mut storage)
-        } else if inline {
+        if inline {
             self.submit_inline_batch(runs,parts,late)
         } else {
             self.submit_with_storage(runs,parts,late,&mut [])
@@ -4658,7 +4657,7 @@ impl Host {
         // unpartitioned path needs neither the allocation nor the writes.
         let track_firsts = !parts.is_empty();
         #[cfg(test)]
-        let track_firsts = track_firsts || !DR18_OMIT_EMPTY.get();
+        let track_firsts = track_firsts || runs.len() <= 1 || !DR18_OMIT_EMPTY.get();
         let mut firsts = if track_firsts { Vec::with_capacity(runs.len()) } else { Vec::new() };
         let mut batch = Batch::default();
         #[cfg(feature = "diagnostics")]
@@ -4699,7 +4698,7 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
-        let omit_empty = parts.is_empty();
+        let omit_empty = runs.len() > 1 && parts.is_empty();
         #[cfg(test)]
         let omit_empty = omit_empty && DR18_OMIT_EMPTY.get();
         #[cfg(any(test, feature = "diagnostics"))]
@@ -4725,6 +4724,9 @@ impl Host {
                     }
                 }
             }
+            #[cfg(not(any(test,feature="diagnostics")))]
+            let empty = omit_empty && list.list.closed_empty();
+            #[cfg(any(test,feature="diagnostics"))]
             let empty = list.list.closed_empty();
             #[cfg(test)]
             let empty = !DR18_RECORD_LEGACY.get() && empty;

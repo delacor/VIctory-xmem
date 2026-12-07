@@ -4622,9 +4622,9 @@ impl Host {
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        // A synchronous single body plus its possible prelude fits inline.
+        // Up to 32 synchronous bodies plus their possible preludes fit inline.
         // Preserve the original Vec for late, partitioned and diagnostic paths.
-        let inline = runs.len() == 1 && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
+        let inline = runs.len() <= 32 && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
         #[cfg(test)]
         let inline = inline && DR18_OMIT_EMPTY.get();
         let mut lists = SubmissionLists::new(inline, 2 * runs.len());
@@ -10778,13 +10778,13 @@ fn pr_empty_list_record_submit_paired() {
 }
 
 enum SubmissionLists {
-    Inline { entries: [Option<ID3D12CommandList>; 2], len: usize },
+    Inline { entries: [Option<ID3D12CommandList>; 64], len: usize },
     Heap(Vec<Option<ID3D12CommandList>>),
 }
 impl SubmissionLists {
     #[inline]
     fn new(inline: bool, capacity: usize) -> Self {
-        if inline { Self::Inline { entries: [None, None], len: 0 } }
+        if inline { Self::Inline { entries: std::array::from_fn(|_|None), len: 0 } }
         else { Self::Heap(Vec::with_capacity(capacity)) }
     }
     #[inline]
@@ -10836,12 +10836,11 @@ fn dr18_empty_native_submission_inline_storage() {
     list.close();
     let body = list.list.submission_list().unwrap();
     let mut inline = SubmissionLists::new(true, 2);
-    inline.push(Some(body.clone()));
-    inline.push(Some(body.clone()));
-    assert_eq!(inline.len(),2);
+    for _ in 0..64 {inline.push(Some(body.clone()));}
+    assert_eq!(inline.len(),64);
     inline.push(Some(body));
-    assert_eq!(inline.len(),3);
+    assert_eq!(inline.len(),65);
     let heap = inline.into_vec();
-    assert_eq!(heap.len(),3);
+    assert_eq!(heap.len(),65);
     assert!(heap.iter().all(Option::is_some));
 }

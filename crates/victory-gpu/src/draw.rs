@@ -62,7 +62,7 @@ const MIXED_SNAPSHOT_MAX:usize=32*32;
 fn capture_mixed_snapshot(table:u64,bytes:usize,storage:&mut [u8;MIXED_SNAPSHOT_MAX])->Option<&[u8]> {
     if bytes==0 || bytes%32!=0 {return None;}
     let snapshot=storage.get_mut(..bytes)?;
-    crate::host::read_into(table as *const u8,snapshot).then_some(snapshot)
+    crate::host::read_into(table as *const u8,snapshot).then_some(&*snapshot)
 }
 
 fn mixed_snapshot_record(snapshot:&[u8],word:u32)->Option<u64>{
@@ -111,21 +111,22 @@ fn dr32_mixed_snapshot_capture_timing() {
             let begin=std::time::Instant::now();
             let mut checksum=0u32;
             for _ in 0..2048 {
-                let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
-                let mut heap=Vec::new();
-                let snapshot=if stack {
-                    capture_mixed_snapshot(std::hint::black_box(original.as_ptr() as u64),bytes,&mut storage).unwrap()
-                }else{
-                    heap.resize(bytes,0);
-                    assert!(crate::host::read_into(original.as_ptr(),&mut heap));
-                    heap.as_slice()
+                let mut check=|snapshot:&[u8]| {
+                    for i in [0,count-1] {
+                        let at=mixed_snapshot_record(snapshot,(i*8) as u32).unwrap();
+                        let word=unsafe{std::ptr::read_unaligned(at as *const u32)};
+                        checksum=checksum.wrapping_add(std::hint::black_box(word));
+                    }
+                    std::hint::black_box(snapshot);
                 };
-                for i in [0,count-1] {
-                    let at=mixed_snapshot_record(snapshot,(i*8) as u32).unwrap();
-                    let word=unsafe{std::ptr::read_unaligned(at as *const u32)};
-                    checksum=checksum.wrapping_add(std::hint::black_box(word));
+                if stack {
+                    let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+                    check(capture_mixed_snapshot(std::hint::black_box(original.as_ptr() as u64),bytes,&mut storage).unwrap());
+                }else{
+                    let mut heap=vec![0u8;bytes];
+                    assert!(crate::host::read_into(std::hint::black_box(original.as_ptr()),&mut heap));
+                    check(&heap);
                 }
-                std::hint::black_box(snapshot);
             }
             (begin.elapsed().as_nanos(),checksum)
         };

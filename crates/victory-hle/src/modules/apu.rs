@@ -306,7 +306,17 @@ fn run(job: Job) {
             }
             Command::Notify => {}
             Command::Process(command) => match decoder.as_mut() {
-                Some(d) => process(d, options, &command, &mut result),
+                Some(decoder) => {
+                    // Reuse scratch on the decoder or calling thread.
+                    thread_local! {
+                        static PCM: std::cell::RefCell<Vec<f32>> = const {
+                            std::cell::RefCell::new(Vec::new())
+                        };
+                    }
+                    PCM.with_borrow_mut(|pcm| {
+                        process(decoder, pcm, options, &command, &mut result)
+                    });
+                }
                 None => result.error = INVALID_STREAM,
             },
         }
@@ -523,7 +533,13 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    pcm: &mut Vec<f32>,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -536,8 +552,11 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let needed = MAX_FRAMES * channels;
+    if pcm.len() < needed {
+        pcm.resize(needed, 0.0);
+    }
+    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -1184,10 +1203,7 @@ mod tests {
         );
         // Front slot (job A) is still blocked, so dequeue returns PENDING_RESULTS.
         let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
-        assert_eq!(
-            XApuDequeueResult(handle, res.as_mut_ptr()),
-            PENDING_RESULTS
-        );
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), PENDING_RESULTS);
 
         // Release job A: completing at the front must signal the event again.
         drop(hold);

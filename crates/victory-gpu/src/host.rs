@@ -4622,7 +4622,12 @@ impl Host {
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        // A synchronous single body plus its possible prelude fits inline.
+        // Preserve the original Vec for late, partitioned and diagnostic paths.
+        let inline = runs.len() == 1 && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
+        #[cfg(test)]
+        let inline = inline && DR18_OMIT_EMPTY.get();
+        let mut lists = SubmissionLists::new(inline, 2 * runs.len());
         // Only partition cuts consume native list offsets. The ordinary
         // unpartitioned path needs neither the allocation nor the writes.
         let track_firsts = !parts.is_empty();
@@ -4772,6 +4777,7 @@ impl Host {
                 .iter()
                 .filter_map(|&n| firsts.get(n).copied())
                 .collect();
+            let lists = lists.into_vec();
             let inside = barriers_at(lists.len(), &cuts);
             PART_CALLS[CALLS_CUTS].fetch_add(inside.len() as u64, Ordering::Relaxed);
             let lists = if !inside.is_empty() && parts_in_one_call() {
@@ -10769,4 +10775,73 @@ fn pr_empty_list_record_submit_paired() {
     }
     DR18_OMIT_EMPTY.set(true);
     DR18_RECORD_LEGACY.set(false);
+}
+
+enum SubmissionLists {
+    Inline { entries: [Option<ID3D12CommandList>; 2], len: usize },
+    Heap(Vec<Option<ID3D12CommandList>>),
+}
+impl SubmissionLists {
+    #[inline]
+    fn new(inline: bool, capacity: usize) -> Self {
+        if inline { Self::Inline { entries: [None, None], len: 0 } }
+        else { Self::Heap(Vec::with_capacity(capacity)) }
+    }
+    #[inline]
+    fn push(&mut self, value: Option<ID3D12CommandList>) {
+        match self {
+            Self::Inline { entries, len } if *len < entries.len() => {
+                entries[*len] = value;
+                *len += 1;
+            }
+            Self::Heap(values) => values.push(value),
+            _ => {
+                let old = std::mem::replace(self, Self::Heap(Vec::new()));
+                let mut values = old.into_vec();
+                values.push(value);
+                *self = Self::Heap(values);
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    fn insert(&mut self, index: usize, value: Option<ID3D12CommandList>) {
+        let old = std::mem::replace(self, Self::Heap(Vec::new()));
+        let mut values = old.into_vec();
+        values.insert(index, value);
+        *self = Self::Heap(values);
+    }
+    fn into_vec(self) -> Vec<Option<ID3D12CommandList>> {
+        match self {
+            Self::Heap(values) => values,
+            Self::Inline { entries, len } => entries.into_iter().take(len).collect(),
+        }
+    }
+}
+impl std::ops::Deref for SubmissionLists {
+    type Target = [Option<ID3D12CommandList>];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Heap(values) => values,
+            Self::Inline { entries, len } => &entries[..*len],
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr18_empty_native_submission_inline_storage() {
+    let host = host().expect("WARP host");
+    let list = host.new_list().unwrap();
+    list.close();
+    let body = list.list.submission_list().unwrap();
+    let mut inline = SubmissionLists::new(true, 2);
+    inline.push(Some(body.clone()));
+    inline.push(Some(body.clone()));
+    assert_eq!(inline.len(),2);
+    inline.push(Some(body));
+    assert_eq!(inline.len(),3);
+    let heap = inline.into_vec();
+    assert_eq!(heap.len(),3);
+    assert!(heap.iter().all(Option::is_some));
 }

@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::resource::RootIndexedView;
@@ -56,13 +57,24 @@ struct NativeTableSource {
     kinds:Vec<(u32,ResourceType)>,
 }
 
-const MIXED_SNAPSHOT_MAX:usize=32*32;
+const MIXED_SNAPSHOT_MAX: usize = 32 * 32;
 
 // Use caller-owned bounded storage; never retain its address in a lease.
-fn capture_mixed_snapshot(table:u64,bytes:usize,storage:&mut [u8;MIXED_SNAPSHOT_MAX])->Option<&[u8]> {
-    if bytes==0 || bytes%32!=0 {return None;}
-    let snapshot=storage.get_mut(..bytes)?;
-    crate::host::read_into(table as *const u8,snapshot).then_some(&*snapshot)
+fn capture_mixed_snapshot(
+    table: u64,
+    bytes: usize,
+    storage: &mut [MaybeUninit<u8>; MIXED_SNAPSHOT_MAX],
+) -> Option<&[u8]> {
+    if bytes == 0 || bytes % 32 != 0 {
+        return None;
+    }
+    let prefix = storage.get_mut(..bytes)?;
+    for byte in prefix.iter_mut() {
+        byte.write(0);
+    }
+    // SAFETY: every byte in the prefix is initialized above.
+    let snapshot = unsafe { std::slice::from_raw_parts_mut(prefix.as_mut_ptr().cast::<u8>(), bytes) };
+    crate::host::read_into(table as *const u8, snapshot).then_some(&*snapshot)
 }
 
 fn mixed_snapshot_record(snapshot:&[u8],word:u32)->Option<u64>{
@@ -103,7 +115,7 @@ fn dr32_mixed_snapshot_capture_timing() {
     for count in [2usize,3,4,8,16,24,31,32] {
         let bytes=count*32;
         let original=(0..bytes).map(|i|(i.wrapping_mul(37)) as u8).collect::<Vec<_>>();
-        let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+        let mut storage = [MaybeUninit::uninit(); MIXED_SNAPSHOT_MAX];
         assert!(capture_mixed_snapshot(original.as_ptr() as u64,0,&mut storage).is_none());
         assert!(capture_mixed_snapshot(original.as_ptr() as u64,MIXED_SNAPSHOT_MAX+32,&mut storage).is_none());
         assert_eq!(capture_mixed_snapshot(original.as_ptr() as u64,bytes,&mut storage).unwrap(),original.as_slice());
@@ -120,7 +132,7 @@ fn dr32_mixed_snapshot_capture_timing() {
                     std::hint::black_box(snapshot);
                 };
                 if stack {
-                    let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+                    let mut storage = [MaybeUninit::uninit(); MIXED_SNAPSHOT_MAX];
                     check(capture_mixed_snapshot(std::hint::black_box(original.as_ptr() as u64),bytes,&mut storage).unwrap());
                 }else{
                     let mut heap=vec![0u8;bytes];
@@ -2525,7 +2537,7 @@ impl State {
             table.checked_sub(u64::from(RECORDS_SPACE)).and_then(|at|at.checked_add(bytes as u64)).is_some_and(|end|end<=REACH){return None;}
         let key=(table,std::ptr::from_ref(group) as usize,stores,0);
         if self.scanned.get(&key).is_some_and(|&(epoch,_,_)|epoch==list.epoch()){return None;}
-        let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+        let mut storage = [MaybeUninit::uninit(); MIXED_SNAPSHOT_MAX];
         let snapshot=capture_mixed_snapshot(table,bytes,&mut storage)?;
         let mut requests=Vec::new();
         for binding in &translated.native_bindings {

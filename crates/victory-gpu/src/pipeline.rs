@@ -554,18 +554,29 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
         if dynamic.iter().any(|u|native.root_indexed_views.get(u.dword as usize)
             .is_none_or(|v|v.table_slot!=u.slot||v.shift!=5)){return None;}
         let specialized = |slot| words.iter().any(|&(s, _)| s == slot);
-        // A whole table group must be covered: never retain the old shader
-        // lookup chain for that group or remove unrelated descriptor work.
-        if baseline.used.iter().any(|u| u.root == RootType::Table && specialized(u.slot)
-            && (!matches!(u.kind, ResourceType::Srv | ResourceType::Cbv)
-                || !words.contains(&(u.slot, u.table_offset_dwords))))
-            || native.root_indexed_views.iter().any(|v| specialized(v.table_slot))
-            || native.user_data.iter().any(|u| u.root == RootType::Table && specialized(u.slot))
-        { return None; }
-        let remaining: Vec<_> = baseline.used.iter().copied()
-            .filter(|u| u.root != RootType::Table || !specialized(u.slot)).collect();
-        let tables = crate::draw::TablePlan::new(&remaining, &native.root_indexed_views)
-            .with_native_sources(&baseline.used, native.user_data.iter().map(|u| (u.root,u.slot,u.dword)), &native.root_indexed_views)?;
+        let partial = |slot| specialized(slot) && (
+            baseline.used.iter().any(|u|u.root==RootType::Table && u.slot==slot &&
+                (!matches!(u.kind,ResourceType::Srv|ResourceType::Cbv)||!words.contains(&(slot,u.table_offset_dwords))))
+            || native.root_indexed_views.iter().any(|v|v.table_slot==slot)
+            || native.user_data.iter().any(|u|u.root==RootType::Table && u.slot==slot));
+        let mixed=words.iter().find(|&&(slot,_)|partial(slot)).map(|&(slot,_)|slot);
+        if let Some(slot)=mixed {
+            // Independent, conservative snapshot experiment: one static
+            // read-only mixed group, no native texture/dynamic publication.
+            if std::env::var("VICTORY_NATIVE_MIXED_SNAPSHOT").as_deref()!=Ok("1")
+                || textures!=0 || !dynamic.is_empty() || words.iter().any(|&(s,_)|s!=slot)
+                || baseline.host.root_indexed_views.iter().any(|v|v.table_slot==slot)
+                || native.root_indexed_views.iter().any(|v|v.table_slot==slot)
+                || !native.user_data.iter().any(|u|u.root==RootType::Table&&u.slot==slot)
+                || baseline.used.iter().any(|u|u.root==RootType::Table&&u.slot==slot&&
+                    (!matches!(u.kind,ResourceType::Srv|ResourceType::Cbv)||u.table_offset_dwords>=256))
+            {return None;}
+        }
+        let remaining:Vec<_>=baseline.used.iter().copied()
+            .filter(|u|u.root!=RootType::Table || !specialized(u.slot) || mixed==Some(u.slot)).collect();
+        let tables=crate::draw::TablePlan::new(&remaining,&native.root_indexed_views)
+            .with_native_sources(&baseline.used,native.user_data.iter().map(|u|(u.root,u.slot,u.dword)),&native.root_indexed_views)?
+            .with_mixed_snapshot(mixed);
         let constant_span=crate::draw::constant_payload_span(native.user_data.iter().map(|u|(u.root,u.slot,u.dword,u.index as usize)));
         let translated = Translated {
             constant_span,
@@ -574,6 +585,7 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
         };
         let mut key = blake3::Hasher::new();
         key.update(b"native-resource-v3");
+        if mixed.is_some(){key.update(b"mixed-snapshot-v1");}
         key.update(&shader.container);
         let alternate = Arc::new(Shader {
             stage: shader.stage, hash: key.finalize().to_hex()[..16].to_owned(),

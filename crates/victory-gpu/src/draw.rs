@@ -2384,14 +2384,31 @@ impl State {
     fn native_mixed_bindings<'a>(&self,list:&HostList,baseline:&'a HostPipeline,variant:&HostPipeline)
         ->Option<(Vec<u32>,MixedNativeSnapshot<'a>)>
     {
-        use victory_shader::emit::{RECORDS_SPACE,USER_NATIVE_RAW_SRV};
-        const REACH:u64=0xE000_0000;
         let [base]=baseline.stages.as_slice() else{return None;};
         let [stage]=variant.stages.as_slice() else{return None;};
-        let translated=stage.translated();
-        let slot=translated.tables.mixed_snapshot?;
         let original=base.translated();
-        let group=original.tables.groups.iter().find(|g|g.slot==slot)?;
+        self.native_mixed_plans(list,&original.tables,original.stores,&stage.translated().tables,
+            crate::records::native_raw_snapshot,crate::records::native_raw_proof,
+            |bytes| {
+                let source=crate::records::aside(bytes)? as u64;
+                let offset=u32::try_from(source.checked_sub(u64::from(victory_shader::emit::RECORDS_SPACE))?).ok()?;
+                Some((source,offset))
+            })
+    }
+
+    // Same runtime admission and publication, with the platform allocation
+    // and mirror boundaries supplied by the caller.
+    fn native_mixed_plans<'a>(&self,list:&HostList,original:&'a TablePlan,stores:bool,
+        translated:&TablePlan,
+        resolve:impl Fn(u64,ResourceType)->Option<crate::records::NativeRawPrepared>,
+        proof:impl Fn(u64,ResourceType)->Option<crate::records::NativeRawKey>,
+        reserve:impl FnOnce(usize)->Option<(u64,u32)>)
+        ->Option<(Vec<u32>,MixedNativeSnapshot<'a>)>
+    {
+        use victory_shader::emit::{RECORDS_SPACE,USER_NATIVE_RAW_SRV};
+        const REACH:u64=0xE000_0000;
+        let slot=translated.mixed_snapshot?;
+        let group=original.groups.iter().find(|g|g.slot==slot)?;
         if !group.indexed.is_empty()||!group.uavs.is_empty()||group.max_dword>=256{return None;}
         let Root::Table(table)=*self.roots_ref(true).get(usize::from(slot))? else{return None;};
         let heap=self.heap_of(table)?;
@@ -2400,26 +2417,25 @@ impl State {
         if table%32!=0||heap.samplers()||u64::from(heap.index(table)?)+u64::from(records)>u64::from(heap.count()){return None;}
         if !crate::um::cpu_ask(table,bytes as u64,"record table") &&
             table.checked_sub(u64::from(RECORDS_SPACE)).and_then(|at|at.checked_add(bytes as u64)).is_some_and(|end|end<=REACH){return None;}
-        let key=(table,std::ptr::from_ref(group) as usize,original.stores,0);
+        let key=(table,std::ptr::from_ref(group) as usize,stores,0);
         if self.scanned.get(&key).is_some_and(|&(epoch,_,_)|epoch==list.epoch()){return None;}
         let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
         let snapshot=capture_mixed_snapshot(table,bytes,&mut storage)?;
         let mut requests=Vec::new();
-        for binding in &translated.tables.native_bindings {
+        for binding in &translated.native_bindings {
             if binding.slot!=slot||binding.root!=RootType::Other(USER_NATIVE_RAW_SRV)||binding.dynamic.is_some()
                 ||binding.word%8!=0||binding.word>group.max_dword{return None;}
             requests.push((mixed_snapshot_record(snapshot,binding.word)?,binding.kind?));
         }
         if requests.is_empty()||requests.len()>8{return None;}
-        let prepared=requests.iter().map(|&(at,kind)|crate::records::native_raw_snapshot(at,kind)).collect::<Option<Vec<_>>>()?;
+        let prepared=requests.iter().map(|&(at,kind)|resolve(at,kind)).collect::<Option<Vec<_>>>()?;
         let keys=crate::records::native_raw_key(&prepared)?;
         let lease=crate::records::native_raw_publish(&prepared)?;
-        if !requests.iter().zip(&keys).all(|(&(at,kind),key)|crate::records::native_raw_proof(at,kind).as_ref()==Some(key)){return None;}
+        if !requests.iter().zip(&keys).all(|(&(at,kind),key)|proof(at,kind).as_ref()==Some(key)){return None;}
         let indices=(0..requests.len()).map(|i|lease.index().checked_add(i as u32)).collect::<Option<Vec<_>>>()?;
         // Reserve the legacy GPU-visible snapshot only after the entire raw
         // lease is proven. All earlier failures drop the uncommitted lease.
-        let source=crate::records::aside(bytes)? as u64;
-        let offset=u32::try_from(source.checked_sub(u64::from(RECORDS_SPACE))?).ok()?;
+        let (source,offset)=reserve(bytes)?;
         unsafe{std::ptr::copy_nonoverlapping(snapshot.as_ptr(),source as *mut u8,bytes);}
         list.retain_mixed_native_lease(lease);
         Some((indices,MixedNativeSnapshot{group,table,source,offset}))

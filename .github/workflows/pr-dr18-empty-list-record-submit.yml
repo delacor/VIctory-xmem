@@ -1,7 +1,7 @@
-name: PR DR34 unaffected singleton qualification
+name: PR DR36 initialized-prefix submission qualification
 on:
   push:
-    branches: ['pr/dr34-empty-single-bypass-20261207']
+    branches: ['pr/dr36-empty-init-on-push-20261207']
 permissions:
   contents: read
 jobs:

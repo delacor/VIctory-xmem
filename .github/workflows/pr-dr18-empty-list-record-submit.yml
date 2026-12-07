@@ -1,4 +1,4 @@
-name: PR empty lists complete recording submission
+name: PR DR28 active Close strict qualification
 on:
   push:
     branches: ['prc/dr18-empty-list-native-base-20261207']
@@ -30,3 +30,15 @@ jobs:
               if pct>0: bad.append((case,pct))
           assert not bad,bad
           PY
+  independent:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/dr27-empty-causal/compare.py

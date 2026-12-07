@@ -1,0 +1,15 @@
+name: DR XVIII empty native command lists
+on:
+  push:
+    branches: ['btd/dr18-empty-command-lists-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr18_empty_native_submission -- --nocapture --test-threads=1
+        env:
+          VICTORY_D3D12_WARP: '1'

@@ -1,7 +1,7 @@
-name: PR DR32 mixed snapshot capture qualification
+name: PR DR34 mixed runtime admission qualification
 on:
   push:
-    branches: ['pr/dr32-native-mixed-timing-20261207']
+    branches: ['pr/dr34-mixed-runtime-admission-20261207']
 permissions:
   contents: read
 jobs:
@@ -17,6 +17,7 @@ jobs:
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --release --lib dr30_mixed_snapshot_exact -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr34_mixed_runtime_admission_exact -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib native_compiled_binding_plan_preserves_order_and_admission -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib native_recording_key_requires_exact_identity -- --nocapture --test-threads=1
       - shell: bash

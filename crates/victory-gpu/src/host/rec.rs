@@ -101,6 +101,8 @@ impl Rec {
     // Close/Reset themselves are not work recorded into the list.
     pub(crate) fn close_recording(&self) -> windows::core::Result<()> {
         let state = self.state.load(Relaxed);
+        // Active lists need only the native Close; no empty-proof branch.
+        if state == ACCESSED { return unsafe { self.list.Close() }; }
         if state & HELD != 0 { self.flush(); }
         unsafe { self.list.Close()?; }
         // Active recordings cannot be empty. Avoid a locked RMW on

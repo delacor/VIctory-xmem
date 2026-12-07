@@ -4542,16 +4542,25 @@ impl Host {
         parts: &[usize],
         late: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        // A singleton cannot remove a native submission boundary.
-        // Leave it on the existing heap path in both arms.
-        let inline = (2..=32).contains(&runs.len()) && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
+        // Keep the original singleton submission boundary and use two slots.
+        let inline = (1..=32).contains(&runs.len()) && !late && parts.is_empty() && !cfg!(feature = "diagnostics");
         #[cfg(test)]
         let inline = inline && DR18_OMIT_EMPTY.get();
-        if inline {
+        if inline && runs.len()==1 {
+            self.submit_inline_single(runs,parts,late)
+        } else if inline {
             self.submit_inline_batch(runs,parts,late)
         } else {
             self.submit_with_storage(runs,parts,late,&mut [])
         }
+    }
+
+    // A singleton has at most one prelude and one body. No heap allocation.
+    #[inline(never)]
+    fn submit_inline_single<'a>(&'a self,runs:&[&HostList],parts:&[usize],late:bool)
+        -> Option<(std::sync::MutexGuard<'a,u64>,Sent)> {
+        let mut storage=[const{std::mem::MaybeUninit::uninit()};2];
+        self.submit_with_storage(runs,parts,late,&mut storage)
     }
 
     // Keep the 64-slot frame out of the singleton and heap paths.
@@ -4657,7 +4666,7 @@ impl Host {
         // unpartitioned path needs neither the allocation nor the writes.
         let track_firsts = !parts.is_empty();
         #[cfg(test)]
-        let track_firsts = track_firsts || runs.len() <= 1 || !DR18_OMIT_EMPTY.get();
+        let track_firsts = track_firsts || !DR18_OMIT_EMPTY.get();
         let mut firsts = if track_firsts { Vec::with_capacity(runs.len()) } else { Vec::new() };
         let mut batch = Batch::default();
         #[cfg(feature = "diagnostics")]

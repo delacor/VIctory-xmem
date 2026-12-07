@@ -4623,8 +4623,12 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        // Only partition cuts consume native list offsets. The ordinary
+        // unpartitioned path needs neither the allocation nor the writes.
+        let track_firsts = !parts.is_empty();
+        #[cfg(test)]
+        let track_firsts = track_firsts || !DR18_OMIT_EMPTY.get();
+        let mut firsts = if track_firsts { Vec::with_capacity(runs.len()) } else { Vec::new() };
         let mut batch = Batch::default();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
@@ -4673,7 +4677,7 @@ impl Host {
         let mut omitted_bodies = 0usize;
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
-            firsts.push(lists.len());
+            if track_firsts { firsts.push(lists.len()); }
             if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
                 lists.push(Some(prelude));
             }
@@ -4691,6 +4695,8 @@ impl Host {
                 }
             }
             let empty = list.list.closed_empty();
+            #[cfg(test)]
+            let empty = !DR18_RECORD_LEGACY.get() && empty;
             #[cfg(any(test, feature = "diagnostics"))]
             { empty_bodies += usize::from(empty); }
             if !omit_empty || !empty {
@@ -10514,6 +10520,7 @@ fn long_frame() {
 #[cfg(test)]
 thread_local! {
     static DR18_OMIT_EMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static DR18_RECORD_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DR18_BODY_CENSUS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
 }
 
@@ -10724,6 +10731,7 @@ fn pr_empty_list_record_submit_paired() {
         let refs=lists.iter().collect::<Vec<_>>();
         let run=|candidate:bool| {
             DR18_OMIT_EMPTY.set(candidate);
+            DR18_RECORD_LEGACY.set(!candidate);
             unsafe{std::ptr::write_bytes(bp,0,65536);}
             let before=*host.submitted.lock().unwrap();
             let start=Instant::now();
@@ -10745,7 +10753,7 @@ fn pr_empty_list_record_submit_paired() {
             let ns=start.elapsed().as_nanos();
             assert_eq!(*host.submitted.lock().unwrap(),before+4);
             assert!(unsafe{host.fence.GetCompletedValue()}>=before+4);
-            assert_eq!(DR18_BODY_CENSUS.get(),(n,empty,if candidate{empty.min(n-1)}else{0}));
+            assert_eq!(DR18_BODY_CENSUS.get(),(n,if candidate{empty}else{0},if candidate{empty.min(n-1)}else{0}));
             let out=unsafe{std::slice::from_raw_parts(bp,65536)};
             if empty==n {assert!(out.iter().all(|&b|b==0));}
             else {assert_eq!(out,&pattern[..]);}
@@ -10760,4 +10768,5 @@ fn pr_empty_list_record_submit_paired() {
         }
     }
     DR18_OMIT_EMPTY.set(true);
+    DR18_RECORD_LEGACY.set(false);
 }

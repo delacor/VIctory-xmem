@@ -4707,14 +4707,15 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
-        let omit_empty = runs.len() > 1 && parts.is_empty();
+        let omit_in_parts = !parts.is_empty() && omit_empty_partitioned();
+        let omit_empty = runs.len() > 1 && (parts.is_empty() || omit_in_parts);
         #[cfg(test)]
         let omit_empty = omit_empty && DR18_OMIT_EMPTY.get();
         #[cfg(any(test, feature = "diagnostics"))]
         let mut empty_bodies = 0usize;
         #[cfg(any(test, feature = "diagnostics"))]
         let mut omitted_bodies = 0usize;
-        for list in runs {
+        for (index, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air);
             if track_firsts { firsts.push(lists.len()); }
             if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
@@ -4741,7 +4742,10 @@ impl Host {
             let empty = !DR18_RECORD_LEGACY.get() && empty;
             #[cfg(any(test, feature = "diagnostics"))]
             { empty_bodies += usize::from(empty); }
-            if !omit_empty || !empty {
+            // Keep each partition's first body so its queue boundary
+            // remains valid even when it contains only empty recordings.
+            let keep_boundary = omit_in_parts && (index == 0 || parts.contains(&index));
+            if !omit_empty || !empty || keep_boundary {
                 lists.push(list.list.submission_list());
             } else {
                 #[cfg(any(test, feature = "diagnostics"))]
@@ -10560,8 +10564,19 @@ fn long_frame() {
     }
 }
 
+fn omit_empty_partitioned() -> bool {
+    #[cfg(test)]
+    return DR18_OMIT_PARTITIONED.get();
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_OMIT_EMPTY_PARTITIONED"))
+    }
+}
+
 #[cfg(test)]
 thread_local! {
+    static DR18_OMIT_PARTITIONED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DR18_OMIT_EMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static DR18_RECORD_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DR18_BODY_CENSUS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
@@ -10592,7 +10607,13 @@ fn dr18_empty_native_submission() {
     };
     for candidate in [false,true] {
         DR18_OMIT_EMPTY.set(candidate);
-        for (late,partitioned) in [(false,false),(true,false),(true,true)] {
+        for (late, partitioned, omit_in_parts) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            DR18_OMIT_PARTITIONED.set(omit_in_parts);
             let lists=make(9);
             let steps=Arc::new(AtomicUsize::new(0));
             let finished=Arc::new(AtomicUsize::new(0));
@@ -10640,7 +10661,11 @@ fn dr18_empty_native_submission() {
                 lists[0].close();
                 assert!(lists[0].list.closed_empty());
             }
-            let expected=if candidate && !partitioned {5}else{0};
+            let expected = match (candidate, partitioned, omit_in_parts) {
+                (true, false, _) => 5,
+                (true, true, true) => 3,
+                _ => 0,
+            };
             assert_eq!(DR18_BODY_CENSUS.get(),(9,5,expected));
             assert_eq!(*host.submitted.lock().unwrap(),old_fence+1);
             assert!(unsafe{host.fence.GetCompletedValue()}>=old_fence+1);
@@ -10653,7 +10678,9 @@ fn dr18_empty_native_submission() {
             assert_ne!(times[0],u64::MAX);
             assert_ne!(times[1],u64::MAX);
             assert!(times[1]>=times[0]);
-            println!("DR18_EXACT candidate={candidate} late={late} partitioned={partitioned} omitted={expected}");
+            println!(
+                "DR18_EXACT candidate={candidate} late={late} partitioned={partitioned} omit_in_parts={omit_in_parts} omitted={expected}"
+            );
         }
         let lists=make(8);
         let done=Arc::new(AtomicUsize::new(0));
@@ -10672,6 +10699,26 @@ fn dr18_empty_native_submission() {
         assert_eq!(done.load(Ordering::SeqCst),16);
         assert_eq!(DR18_BODY_CENSUS.get(),(8,8,if candidate{7}else{0}));
         println!("DR18_ALL_EMPTY exact candidate={candidate}");
+
+        let partitioned = make(8);
+        let parts_done = Arc::new(AtomicUsize::new(0));
+        for list in &partitioned {
+            let done = parts_done.clone();
+            list.after_gpu(move || { done.fetch_add(1, Ordering::SeqCst); });
+            list.close();
+        }
+        let before = *host.submitted.lock().unwrap();
+        let detached = partitioned
+            .into_iter()
+            .map(crate::list::Detached::dr18_from_host)
+            .collect();
+        host.execute_parts(detached, (0..8).collect(), &[2, 5]);
+        settle_for_fence();
+        assert_eq!(DR18_BODY_CENSUS.get(), (8, 8, if candidate { 5 } else { 0 }));
+        assert_eq!(*host.submitted.lock().unwrap(), before + 1);
+        assert!(unsafe { host.fence.GetCompletedValue() } >= before + 1);
+        assert_eq!(parts_done.load(Ordering::SeqCst), 8);
+        DR18_OMIT_PARTITIONED.set(false);
 
         let texture=crate::resource::dr18_test_render_target();
         let copy=crate::resource::host_copy(texture).expect("host render target");

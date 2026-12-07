@@ -10705,3 +10705,59 @@ fn dr18_empty_native_submission() {
     DR18_OMIT_EMPTY.set(true);
     unsafe {assert!(host.device.GetDeviceRemovedReason().is_ok());}
 }
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "paired complete recording, reset, close and native submission"]
+fn pr_empty_list_record_submit_paired() {
+    use std::{hint::black_box,time::Instant};
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let (a,ap)=host.shared_buffer(65536).expect("producer");
+    let (b,bp)=host.shared_buffer(65536).expect("consumer");
+    let pattern:Vec<u8>=(0..65536usize).map(|i|(i.wrapping_mul(13)^(i>>8)) as u8).collect();
+    unsafe{std::ptr::copy_nonoverlapping(pattern.as_ptr(),ap,pattern.len());}
+    for (case,n,empty) in [("single",1usize,0usize),("active",32,0),("mixed",64,48),("empty",64,64)] {
+        let lists:Vec<_>=(0..n).map(|_|host.new_list().unwrap()).collect();
+        for list in &lists {list.close();}
+        let refs=lists.iter().collect::<Vec<_>>();
+        let run=|candidate:bool| {
+            DR18_OMIT_EMPTY.set(candidate);
+            unsafe{std::ptr::write_bytes(bp,0,65536);}
+            let before=*host.submitted.lock().unwrap();
+            let start=Instant::now();
+            for turn in 0..4 {
+                for (i,list) in lists.iter().enumerate() {
+                    list.reset();
+                    // Rotate the empty slots so no list's proof persists
+                    // across reset from an earlier empty recording.
+                    if (i+turn)%n>=empty {
+                        unsafe{
+                            list.list.CopyBufferRegion(&b,0,&a,0,65536);
+                            list.list.barriers(&[crate::indirect::uav_barrier()]);
+                        }
+                    }
+                    list.close();
+                }
+                host.execute(black_box(&refs));
+            }
+            let ns=start.elapsed().as_nanos();
+            assert_eq!(*host.submitted.lock().unwrap(),before+4);
+            assert!(unsafe{host.fence.GetCompletedValue()}>=before+4);
+            assert_eq!(DR18_BODY_CENSUS.get(),(n,empty,if candidate{empty.min(n-1)}else{0}));
+            let out=unsafe{std::slice::from_raw_parts(bp,65536)};
+            if empty==n {assert!(out.iter().all(|&b|b==0));}
+            else {assert_eq!(out,&pattern[..]);}
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            ns
+        };
+        run(false);run(true);
+        for pair in 0..16 {
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("PR_EMPTY_RECORD case={case} pair={pair} baseline_ns={b} candidate_ns={c}");
+        }
+    }
+    DR18_OMIT_EMPTY.set(true);
+}

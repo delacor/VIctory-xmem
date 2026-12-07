@@ -10778,18 +10778,24 @@ fn pr_empty_list_record_submit_paired() {
 }
 
 enum SubmissionLists {
+    Single { entries: [Option<ID3D12CommandList>; 2], len: usize },
     Inline { entries: [Option<ID3D12CommandList>; 64], len: usize },
     Heap(Vec<Option<ID3D12CommandList>>),
 }
 impl SubmissionLists {
     #[inline]
     fn new(inline: bool, capacity: usize) -> Self {
-        if inline { Self::Inline { entries: std::array::from_fn(|_|None), len: 0 } }
+        if inline && capacity <= 2 { Self::Single { entries: [None, None], len: 0 } }
+        else if inline { Self::Inline { entries: std::array::from_fn(|_|None), len: 0 } }
         else { Self::Heap(Vec::with_capacity(capacity)) }
     }
     #[inline]
     fn push(&mut self, value: Option<ID3D12CommandList>) {
         match self {
+            Self::Single { entries, len } if *len < entries.len() => {
+                entries[*len] = value;
+                *len += 1;
+            }
             Self::Inline { entries, len } if *len < entries.len() => {
                 entries[*len] = value;
                 *len += 1;
@@ -10813,6 +10819,7 @@ impl SubmissionLists {
     fn into_vec(self) -> Vec<Option<ID3D12CommandList>> {
         match self {
             Self::Heap(values) => values,
+            Self::Single { entries, len } => entries.into_iter().take(len).collect(),
             Self::Inline { entries, len } => entries.into_iter().take(len).collect(),
         }
     }
@@ -10823,6 +10830,7 @@ impl std::ops::Deref for SubmissionLists {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Heap(values) => values,
+            Self::Single { entries, len } => &entries[..*len],
             Self::Inline { entries, len } => &entries[..*len],
         }
     }
@@ -10835,7 +10843,13 @@ fn dr18_empty_native_submission_inline_storage() {
     let list = host.new_list().unwrap();
     list.close();
     let body = list.list.submission_list().unwrap();
-    let mut inline = SubmissionLists::new(true, 2);
+    let mut single = SubmissionLists::new(true, 2);
+    for _ in 0..2 { single.push(Some(body.clone())); }
+    assert!(matches!(&single, SubmissionLists::Single { len: 2, .. }));
+    single.push(Some(body.clone()));
+    assert_eq!(single.len(), 3);
+    assert!(single.into_vec().iter().all(Option::is_some));
+    let mut inline = SubmissionLists::new(true, 64);
     for _ in 0..64 {inline.push(Some(body.clone()));}
     assert_eq!(inline.len(),64);
     inline.push(Some(body));

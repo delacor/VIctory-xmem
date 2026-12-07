@@ -769,7 +769,7 @@ pub(crate) fn native_raw_proof(handle: u64, kind: victory_shader::ResourceType) 
     native_raw_proof_with(handle, kind, crate::um::mirror_identity_at)
 }
 
-fn native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
+pub(crate) fn native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
     mirror: impl FnOnce(u64, u64) -> Option<(usize, u64)>) -> Option<NativeRawKey>
 {
     if !victory_shader::emit::records_carry_ranges() { return None; }
@@ -826,11 +826,18 @@ fn native_raw_materialize_with(proof: &NativeRawKey, kind: victory_shader::Resou
 }
 
 pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
+    native_raw_snapshot_with(handle,kind,crate::um::mirror_at)
+}
+
+// The mirror resolver is the platform boundary; WARP fixtures model UM
+// with a real D3D12 resource, but use the identical record/view proof.
+pub(crate) fn native_raw_snapshot_with(handle:u64,kind:victory_shader::ResourceType,
+    mirror:impl FnOnce(u64,u64)->Option<(ID3D12Resource,u64)>)->Option<NativeRawPrepared> {
     if !victory_shader::emit::records_carry_ranges() { return None; }
     let words = read_native_record(handle)?;
     let view = crate::descriptor::view_of(words[1], words[2])?;
     let (start, len) = native_raw_range(words, &view, kind)?;
-    let Some((buffer, offset)) = crate::um::mirror_at(start, u64::from(len)) else {
+    let Some((buffer, offset)) = mirror(start, u64::from(len)) else {
         #[cfg(feature = "diagnostics")]
         native_profile_end(native_profile_start(), "reject_uncovered_or_unmirrored_resource",1,false);
         return None;

@@ -11,7 +11,7 @@ root=Path.cwd()
 fixture=(root/"tools/dr27-empty-causal/fixture.rs").read_text()
 scratch=Path(tempfile.mkdtemp(prefix="empty-causal-"))
 env=dict(os.environ,VICTORY_D3D12_WARP="1",CARGO_TARGET_DIR=str(scratch/"target"))
-pins={"baseline":"8c4e6633098326b94873f86140974306824b0cce","candidate":"c3e0f628f38ef92a091ab483d9eb8b38a771a531"}
+pins={"baseline":"8c4e6633098326b94873f86140974306824b0cce","candidate":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()}
 bins={}
 for arm,pin in pins.items():
     tree=scratch/arm
@@ -36,10 +36,26 @@ def measure(arm):
     return {f"{case}/{profile}":[statistics.median(c) for c in zip(*v)] for (case,profile),v in rows.items()}
 
 measure("baseline");measure("candidate")
+gates={case:[] for case in ("single","active","mixed","empty")}
 for block in range(8):
     arms=["baseline","candidate","candidate","baseline"] if block%2==0 else ["candidate","baseline","baseline","candidate"]
+    measured=[]
     for slot,arm in enumerate(arms):
-        print("DR27_EMPTY_BLOCK",json.dumps(dict(block=block,slot=slot,arm=arm,values=measure(arm))),flush=True)
+        values=measure(arm)
+        measured.append((arm,values))
+        print("DR27_EMPTY_BLOCK",json.dumps(dict(block=block,slot=slot,arm=arm,values=values)),flush=True)
+    for left,right in (measured[:2],measured[2:]):
+        pair=dict((left,right))
+        assert set(pair)=={"baseline","candidate"}
+        for case in gates:
+            b=pair["baseline"][case+"/false"][0]
+            c=pair["candidate"][case+"/false"][0]
+            gates[case].append(100*(c-b)/b)
     # Independent baseline A/A control; no subtraction or regression waiver.
     for slot in range(2):
         print("DR27_EMPTY_AA",json.dumps(dict(block=block,slot=slot,values=measure("baseline"))),flush=True)
+
+assert all(len(p)==16 for p in gates.values())
+medians={case:statistics.median(p) for case,p in gates.items()}
+print("DR28_EMPTY_STRICT_GATES",json.dumps(medians),flush=True)
+assert all(p<=0 for p in medians.values()),medians

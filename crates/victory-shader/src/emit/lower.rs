@@ -23623,7 +23623,7 @@ mod tests {
             mesh_stride: 0,
         };
         let lowered = super::with_quad_mask(|| {
-            super::lower_with_exits(&parts, false, false, false, false, true, false, None)
+            super::lower_with_exits(&parts, false, false, false, false, true, false, None, false)
         })
         .unwrap();
         assert!(

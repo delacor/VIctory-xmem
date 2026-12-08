@@ -162,13 +162,13 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     pub(crate) tables: crate::draw::TablePlan,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
-    /// true when its code is not known.
+    /// Whether the shader's code can store to buffer memory.
+    /// True when its code is not known.
     pub(crate) stores: bool,
-    /// Whether the shader's code can store to any UAV (buffer or image,
-    /// [`stores_any_uav`]); true when its code is not known.
+    /// Whether the shader can store to a buffer or image UAV.
+    /// True when its code is not known.
     pub(crate) writes_uav: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    /// Whether it can store through raw addresses.
     pub(crate) stores_by_address: bool,
 }
 
@@ -301,15 +301,13 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let writes_uav = programs.is_empty() || programs.iter().any(stores_any_uav);
+    let writes = classify_stores(&programs);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
             Some(cs.threads)
         }
         _ => None,
     });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -326,9 +324,9 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         threads,
         used,
         tables,
-        stores,
-        writes_uav,
-        stores_by_address,
+        stores: writes >= WriteScope::Buffer,
+        writes_uav: writes != WriteScope::None,
+        stores_by_address: writes == WriteScope::Address,
     })
 }
 
@@ -466,77 +464,55 @@ pub(crate) fn builder_runs() -> bool {
     true
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-#[cfg(windows)]
-fn stores(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
+/// The broadest write relevant to the pipeline's three write queries.
+/// Address writes satisfy the buffer and UAV queries. Image-only writes
+/// satisfy just the UAV query.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WriteScope {
+    None,
+    Image,
+    Buffer,
+    Address,
 }
 
-/// Whether a console program can store to any UAV (buffer OR image/texture) or
-/// has undecodable / indirect-jump code. Used to skip flushing UAV caches on
-/// read-only shader stages during Enhanced Barrier narrowing (`waits.rs`).
-#[cfg(windows)]
-fn stores_any_uav(program: &victory_shader::NativeProgram) -> bool {
+#[cfg(any(windows, test))]
+fn classify_stores(programs: &[victory_shader::NativeProgram]) -> WriteScope {
     use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global
-            | Encoding::Mimg => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
 
-/// Whether a console program can store to memory through raw addresses
-/// (`crate::memory`): a flat or global store or atomic, or code that does
-/// not decode. The programs that only walk ray-tracing structures do not,
-/// whatever they store through views.
-#[cfg(windows)]
-fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name().is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            })
-    })
+    if programs.is_empty() {
+        return WriteScope::Address;
+    }
+    let mut scope = WriteScope::None;
+    for program in programs {
+        let Ok(code) = decode(&program.code) else {
+            return WriteScope::Address;
+        };
+        for instruction in code {
+            let buffer_store = || {
+                instruction.name().is_none_or(|name| {
+                    (name.contains("store") || name.contains("atomic")) && !name.contains("scratch")
+                })
+            };
+            let write = match instruction.encoding {
+                Encoding::Flat | Encoding::Global if buffer_store() => return WriteScope::Address,
+                Encoding::Smem | Encoding::Mtbuf | Encoding::Mubuf if buffer_store() => {
+                    WriteScope::Buffer
+                }
+                Encoding::Mimg if buffer_store() => WriteScope::Image,
+                Encoding::Sop1
+                    if instruction.name().is_none_or(|name| {
+                        matches!(name, "s_setpc_b64" | "s_swappc_b64")
+                    }) =>
+                {
+                    WriteScope::Buffer
+                }
+                _ => continue,
+            };
+            scope = scope.max(write);
+        }
+    }
+    scope
 }
 
 #[repr(C)]
@@ -1179,6 +1155,36 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn classifies_shader_writes_conservatively() {
+        use victory_shader::{HwStage, NativeProgram};
+
+        const END: u32 = 0xbf81_0000;
+        let shader = |words: &[u32]| NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 32,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: Default::default(),
+            code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        };
+        let image = shader(&[0xf020_1108, 0x0002_0300, END]);
+        let buffer = shader(&[0xe070_0000, 0x8005_0400, END]);
+        let address = shader(&[0xdc5c_8000, 0x0004_0200, END]);
+        let indirect = shader(&[0xbe80_2008, END]);
+        let mut malformed = shader(&[END]);
+        malformed.code.truncate(1);
+
+        assert_eq!(classify_stores(&[shader(&[END])]), WriteScope::None);
+        assert_eq!(classify_stores(std::slice::from_ref(&image)), WriteScope::Image);
+        assert_eq!(classify_stores(&[image, buffer]), WriteScope::Buffer);
+        assert_eq!(classify_stores(&[indirect]), WriteScope::Buffer);
+        assert_eq!(classify_stores(&[address]), WriteScope::Address);
+        assert_eq!(classify_stores(&[malformed]), WriteScope::Address);
+        assert_eq!(classify_stores(&[]), WriteScope::Address);
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)

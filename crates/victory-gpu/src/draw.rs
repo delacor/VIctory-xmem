@@ -506,6 +506,12 @@ struct Batch {
     wrote: u8,
 }
 
+/// Draw and mesh records require a fresh clamp after a compute write.
+/// Indirect compute dispatches keep their existing batching.
+fn splits_after_compute_write(kind: u32, wrote: u8) -> bool {
+    matches!(kind, 0 | 1 | 10) && wrote & crate::waits::COMPUTE != 0
+}
+
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> =
@@ -6474,6 +6480,19 @@ impl State {
             batch::count(batch::BY_LIST);
         }
         let (id, offset) = (args.source(), args.offset(arguments));
+        // A later cull can rewrite the draw counts of an argument buffer
+        // that the open batch already clamped (#523).
+        static SPLIT_AFTER_WRITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.batch.as_ref().is_some_and(|b| {
+            splits_after_compute_write(kind, b.wrote)
+                && *SPLIT_AFTER_WRITE.get_or_init(|| {
+                    std::env::var_os("VICTORY_INDIRECT_SPLIT_AFTER_WRITE").is_none_or(|v| v != "0")
+                })
+        }) {
+            self.batch = None;
+            batch::count(batch::BY_COMPUTE_WRITE);
+            emit_compute_uav_barrier(list, false);
+        }
         if let Some(b) = &mut self.batch {
             match b.table.place(id, offset, kind) {
                 Ok(at) => return Some((b.scratch.clone(), at, batch::SLOT, false)),
@@ -7485,6 +7504,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn draw_records_split_after_compute_writes() {
+        use super::splits_after_compute_write;
+        use crate::waits::{COMPUTE, DRAWS};
+
+        for kind in [0, 1, 10] {
+            assert!(splits_after_compute_write(kind, COMPUTE));
+            assert!(splits_after_compute_write(kind, COMPUTE | DRAWS));
+            assert!(!splits_after_compute_write(kind, DRAWS));
+            assert!(!splits_after_compute_write(kind, 0));
+        }
+        assert!(!splits_after_compute_write(2, COMPUTE));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

@@ -303,6 +303,13 @@ VICTORY_RECORD_PLACES=1
 # label: Faster buffer lookup
 VICTORY_RECORD_RANGES=1
 
+# Automatic uses direct GPU descriptors when the driver supports them.
+# Choose 0 to use fallback buffer and texture descriptors.
+# A change may require preparing pipelines on the next launch.
+# choices: 0
+# label: Direct GPU descriptors
+VICTORY_RECORDS_VSHARP=
+
 # Uniform descriptor selection for guest loads with an address proven the same
 # for the whole dispatch. Experimental.
 # label: Uniform memory loads

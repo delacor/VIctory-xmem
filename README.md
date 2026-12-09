@@ -400,6 +400,14 @@ it. If you would rather not post logs in public, send the file in a private mess
 | The game is very slow or closes | Look at the newest file in `local/run/`. `local/run/last.log` always points at it |
 | Poor frame rate on a Ryzen 5800X3D or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf`. Cross-queue submission joining is on by default (`1`) and can cost a lot of frame rate on those setups |
 
+### Try the descriptor compatibility path
+
+If the game still stutters once pipelines are ready, try **Compatibility** under **Game Settings →
+Performance & Memory → Direct GPU Descriptors**. From a terminal, use `./run.sh play VICTORY_RECORDS_VSHARP=0`.
+This uses fallback buffer and texture descriptors. After restarting, let pipeline preparation finish and
+compare the same scene. Select **Default (Auto)** or remove the override from `run.conf` to restore automatic
+driver selection.
+
 If you are stuck, open an [issue](https://github.com/lobomfz/VIctory-xmem/issues) and attach the diagnostic report
 (or that log file), or send it privately to the maintainers on Fluxer. The next section says what else to include.
 

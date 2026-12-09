@@ -514,6 +514,7 @@ fn lower_mode(
             early_depth,
             loop_probe,
             fault_tag,
+            cascade_tiles,
             plan,
         )
     };
@@ -557,6 +558,7 @@ fn lower_mode_with(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    cascade_tiles: bool,
     plan: rayquery::Plan,
 ) -> Result<Lowered, ShaderError> {
     let idx = LowerIndex::build(parts);

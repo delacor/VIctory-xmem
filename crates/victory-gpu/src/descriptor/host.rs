@@ -2995,7 +2995,10 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = total.min(1 << 16);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         let vsharp = !self.sampler && self.raw != 0 && victory_shader::emit::records_vsharp();
         let tsharp = vsharp && victory_shader::emit::records_tsharp();
@@ -3015,7 +3018,7 @@ impl HostHeap {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
-                        NumDescriptors: BLOCK,
+                        NumDescriptors: block_size,
                         ..Default::default()
                     })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -3041,14 +3044,14 @@ impl HostHeap {
                     null_view(start);
                 }
                 let mut filled = 1;
-                while filled < BLOCK {
-                    let n = filled.min(BLOCK - filled);
+                while filled < block_size {
+                    let n = filled.min(block_size - filled);
                     host.device
                         .CopyDescriptorsSimple(n, at(filled), start, kind);
                     filled += n;
                 }
                 while done < end {
-                    let n = BLOCK.min(end - done);
+                    let n = block_size.min(end - done);
                     host.device
                         .CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;
@@ -3061,15 +3064,15 @@ impl HostHeap {
             if tsharp_start < total {
                 null_view(start);
                 let mut filled = 1;
-                while filled < BLOCK {
-                    let n = filled.min(BLOCK - filled);
+                while filled < block_size {
+                    let n = filled.min(block_size - filled);
                     host.device
                         .CopyDescriptorsSimple(n, at(filled), start, kind);
                     filled += n;
                 }
                 let mut done = tsharp_start;
                 while done < total {
-                    let n = BLOCK.min(total - done);
+                    let n = block_size.min(total - done);
                     host.device
                         .CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;

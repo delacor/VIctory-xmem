@@ -3,8 +3,11 @@
 `VICTORY_WC_POOLS_RAM=1` starts write-combined title allocations in
 system RAM and skips the VRAM promotion on a physical pool's first
 write-combined mapping. The title's mapping flags stay intact. The
-option defaults off because its higher GTT use can matter on hosts
-with less available memory. `VICTORY_PAGES=1` still allows eligible
+option turns on automatically when the host reports at least 18 GiB
+of total physical RAM. Set `0` for the usual placement policy or `1`
+to select RAM placement explicitly. Hosts below the threshold or
+with an unavailable memory reading use the usual placement policy
+when the setting is unset. `VICTORY_PAGES=1` still allows eligible
 pages to migrate later.
 
 The same-executable comparison used the allocation change on xmem
@@ -14,7 +17,7 @@ RADV 26.3.1 and vkd3d-proton 3.2.0. Both arms used four list workers and
 the 120-second Series X `nort` benchmark at 1080p with FSR 3.1.6 Quality.
 Frame generation was off.
 
-| Measure | Default placement | RAM placement |
+| Measure | RAM placement off | RAM placement on |
 | --- | ---: | ---: |
 | Actual world FPS over 120 seconds | 17.11 | 27.76 |
 | 1% low FPS | 12.3 | 19.4 |

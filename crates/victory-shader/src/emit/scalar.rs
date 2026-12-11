@@ -483,17 +483,31 @@ impl<'a> Lower<'a> {
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                    self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    None
+                    // Signed addition overflows when both operand signs differ from the result.
+                    let a_change = self.s.m.bin(c, Bin::Xor, a, r);
+                    let b_change = self.s.m.bin(c, Bin::Xor, b, r);
+                    let sign = self.s.m.bin(c, Bin::And, a_change, b_change);
+                    let zero = self.s.m.i32(0);
+                    self.s.m.cmp(c, pred::SLT, sign, zero)
                 };
-                (r, carry)
+                (r, Some(carry))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let carry = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    // Signed subtraction overflows when both b and the result differ in sign from a.
+                    let different = self.s.m.bin(c, Bin::Xor, a, b);
+                    let changed = self.s.m.bin(c, Bin::Xor, a, r);
+                    let sign = self.s.m.bin(c, Bin::And, different, changed);
+                    let zero = self.s.m.i32(0);
+                    self.s.m.cmp(c, pred::SLT, sign, zero)
+                };
+                (r, Some(carry))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -696,9 +710,6 @@ impl<'a> Lower<'a> {
                 ) =>
                 {
                     return Ok(());
-                }
-                None if name.starts_with("s_add") || name.starts_with("s_sub") => {
-                    Val::Missing("the carry of a scalar operation")
                 }
                 None => {
                     let z = self.s.m.i32(0);

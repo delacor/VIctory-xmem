@@ -57,18 +57,20 @@ impl Lower<'_> {
             let v = inst.read(Reg::V(r)).ok_or("an image address")?;
             l.i32_of(v)
         };
-        // With a16, two 16-bit components per VGPR starting at `base_reg`, low half first.
-        let addr_packed = |l: &mut Self, base_reg: usize, k: usize| -> Result<V, Why> {
-            let x = addr_u32(l, base_reg + if *a16 { k / 2 } else { k })?;
-            if !*a16 {
-                return Ok(x);
-            }
-            let c = l.cur;
-            let (sh, mask) = (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
-            let x = l.s.m.bin(c, Bin::LShr, x, sh);
-            Ok(l.s.m.bin(c, Bin::And, x, mask))
-        };
-        let addr_val = |l: &mut Self, k: usize| -> Result<V, Why> { addr_packed(l, 0, k) };
+        // Packed address components share a VGPR, low half first.
+        let addr_component =
+            |l: &mut Self, base: usize, k: usize, packed: bool| -> Result<V, Why> {
+                let x = addr_u32(l, base + if packed { k / 2 } else { k })?;
+                if !packed {
+                    return Ok(x);
+                }
+                let c = l.cur;
+                let (sh, mask) = (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
+                let x = l.s.m.bin(c, Bin::LShr, x, sh);
+                Ok(l.s.m.bin(c, Bin::And, x, mask))
+            };
+        let addr_packed = |l: &mut Self, base: usize, k: usize| addr_component(l, base, k, *a16);
+        let addr_val = |l: &mut Self, k: usize| addr_packed(l, 0, k);
         let src = self
             .descriptors
             .get(&(site, false))
@@ -219,7 +221,9 @@ impl Lower<'_> {
                     inst.machine.offset
                 );
             }
-            if merge && crate::envs::var_os("VICTORY_PARTIAL_IMAGE_STORES").is_some_and(|v| v == "0") {
+            if merge
+                && crate::envs::var_os("VICTORY_PARTIAL_IMAGE_STORES").is_some_and(|v| v == "0")
+            {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -337,8 +341,11 @@ impl Lower<'_> {
             self.end_guarded(at, &[]);
             return Ok(());
         }
-        let has_cl = name.ends_with("_cl");
-        let (op, sample) = match name {
+        let (form, g16) = name
+            .strip_suffix("_g16")
+            .map_or((name, false), |form| (form, true));
+        let has_cl = form.ends_with("_cl");
+        let (op, sample) = match form {
             "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
             "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
             "image_sample_b" | "image_sample_b_cl" => (61, true),
@@ -428,7 +435,7 @@ impl Lower<'_> {
             };
             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
             // signed (programmable offsets: gathers only).
-            let offset_word = name.ends_with("_o");
+            let offset_word = form.ends_with("_o");
             let first = usize::from(offset_word)
                 + usize::from(
                     name.starts_with("image_sample_b") || name.starts_with("image_gather4_b"),
@@ -440,19 +447,24 @@ impl Lower<'_> {
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
             let deriv_regs = if op == 63 {
-                if *a16 { grads.div_ceil(2) } else { grads }
+                if g16 { grads.div_ceil(2) } else { grads }
             } else {
                 0
             };
             let coord_base = first + 2 * deriv_regs;
-            // With a16, sampling coordinates, gradients, LOD and clamp are f16.
-            let to_float = |l: &mut Self, x: V| {
-                if *a16 {
+            let to_float_component = |l: &mut Self, x: V, packed: bool| {
+                if packed {
                     let f = l.s.t.f32;
                     l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f, 131, &[x])
                 } else {
                     l.as_float(x)
                 }
+            };
+            let to_float = |l: &mut Self, x: V| to_float_component(l, x, *a16);
+            // Each gradient direction starts at a VGPR boundary.
+            let gradient = |l: &mut Self, axis: usize, component: usize| -> Result<V, Why> {
+                let x = addr_component(l, first + axis * deriv_regs, component, g16)?;
+                Ok(to_float_component(l, x, g16))
             };
             if kind == 5 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
@@ -487,8 +499,7 @@ impl Lower<'_> {
                     let mut x = raw[if *a16 { k / 2 } else { k }];
                     if *a16 {
                         let c = l.cur;
-                        let (sh, mask) =
-                            (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
+                        let (sh, mask) = (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
                         let t = l.s.m.bin(c, Bin::LShr, x, sh);
                         x = l.s.m.bin(c, Bin::And, t, mask);
                     }
@@ -503,9 +514,8 @@ impl Lower<'_> {
                     let i32t = l.s.t.i32;
                     let dims = l.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                     let z = l.s.m.i32(0);
-                    let d = l
-                        .s
-                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                    let d =
+                        l.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
                     for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                         let n = l.s.m.extract(c, d, k as u32);
                         let n = l.s.m.cast(c, Cast::UiToFp, n, l.s.t.f32);
@@ -751,7 +761,9 @@ impl Lower<'_> {
                                 self,
                                 "radvCubeRaw",
                                 crate::emit::shader::OP_RADV_CUBE_RAW,
-                                &[h, sh, op_flags, cs[0], cs[1], cs[2], bias, clamp, fu, fu, fu],
+                                &[
+                                    h, sh, op_flags, cs[0], cs[1], cs[2], bias, clamp, fu, fu, fu,
+                                ],
                                 &mut gathered,
                             )
                         } else {
@@ -780,14 +792,10 @@ impl Lower<'_> {
                     // Pass pre-projected (s, t, face) and raw 2D face-space
                     // (ddx, ddy) straight through RADV.cube_raw so hardware
                     // executes anisotropic image_sample_d directly on cubemaps.
-                    let ddx0_raw = addr_packed(self, first, 0)?;
-                    let ddx0 = to_float(self, ddx0_raw);
-                    let ddx1_raw = addr_packed(self, first, 1)?;
-                    let ddx1 = to_float(self, ddx1_raw);
-                    let ddy0_raw = addr_packed(self, first + deriv_regs, 0)?;
-                    let ddy0 = to_float(self, ddy0_raw);
-                    let ddy1_raw = addr_packed(self, first + deriv_regs, 1)?;
-                    let ddy1 = to_float(self, ddy1_raw);
+                    let ddx0 = gradient(self, 0, 0)?;
+                    let ddx1 = gradient(self, 0, 1)?;
+                    let ddy0 = gradient(self, 1, 0)?;
+                    let ddy1 = gradient(self, 1, 1)?;
                     let op_flags = self.s.m.i32(4 | if has_cl { 0x10 } else { 0 });
                     call_sample(
                         self,
@@ -811,8 +819,7 @@ impl Lower<'_> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = gradient(self, axis, k)?;
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -847,10 +854,8 @@ impl Lower<'_> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        g[k] = gradient(self, 0, k)?;
+                        g[3 + k] = gradient(self, 1, k)?;
                     }
                     args.extend(&os);
                     args.extend(g);

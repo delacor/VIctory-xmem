@@ -292,6 +292,11 @@ fn static_vram_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_STATIC_VRAM").is_none_or(|v| v != "0"))
 }
 
+fn wc_pools_in_ram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WC_POOLS_RAM"))
+}
+
 fn static_window_add(window: usize, bytes: usize) {
     if window == 0 || bytes == 0 {
         return;
@@ -1389,7 +1394,8 @@ pub fn is_demand_pool(id: u32) -> bool {
 
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
     let um = get()?;
-    let use_demand = combined
+    let prefer_card = combined && !wc_pools_in_ram();
+    let use_demand = prefer_card
         && paged
         && demand::on()
         && bytes >= demand::MIN_POOL_BYTES
@@ -1397,7 +1403,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         && um.paging()
         && um.vram.is_some();
     let static_card =
-        !use_demand && combined && paged && static_vram_on() && um.static_card_room(bytes);
+        !use_demand && prefer_card && paged && static_vram_on() && um.static_card_room(bytes);
     let (memory, window, vram, paged, is_demand) = if use_demand
         && let Some(window) = um.paged_grain(bytes, demand::CHUNK_2M as u64, false)
     {
@@ -1413,10 +1419,10 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         );
         (memory, window, true, false, false)
     } else if paged && um.paging() {
-        let (window, card) = um.paged_memory(bytes, combined)?;
+        let (window, card) = um.paged_memory(bytes, prefer_card)?;
         (0, window, card, true, false)
     } else {
-        let (memory, window, vram) = um.memory(bytes, combined)?;
+        let (memory, window, vram) = um.memory(bytes, prefer_card)?;
         (memory, window, vram, false, false)
     };
     if vram && !paged {
@@ -1470,6 +1476,9 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
 }
 
 pub fn pool_to_card(id: u32) -> Option<usize> {
+    if wc_pools_in_ram() {
+        return None;
+    }
     let um = get()?;
     let mut state = um.state();
     let pool = state.pools.get_mut(id as usize)?.as_mut()?;
@@ -2810,6 +2819,29 @@ mod tests {
         }
         pool_gone(id1);
         assert!(!window_on_card(win1, K64), "1w window removed after free");
+    }
+
+    #[test]
+    #[ignore = "requires patched RADV and VICTORY_WC_POOLS_RAM=1"]
+    fn write_combined_pools_can_start_in_system_ram() {
+        assert!(get().is_some(), "requires unified memory");
+        assert!(wc_pools_in_ram(), "enable VICTORY_WC_POOLS_RAM");
+
+        const BYTES: usize = 4 << 20;
+        for (combined, paged) in [(true, false), (true, true), (false, true)] {
+            let at = title_range(BYTES);
+            let (id, window) = pool(BYTES as u64, combined, paged).expect("pool in RAM");
+            assert!(!window_on_card(window, BYTES));
+            assert!(pool_to_card(id).is_none());
+            assert!(!is_demand_pool(id));
+            assert!(alias(id, 0, BYTES, at));
+            span(at, BYTES);
+            fill(at, 0..2, 13);
+            assert!(wrong(&card(at, 2 * K64), 0, 13).is_empty());
+            assert!(unalias(at, BYTES));
+            span_gone(at);
+            pool_gone(id);
+        }
     }
 
     #[test]

@@ -353,6 +353,13 @@ lists the same settings with an explanation of each.
 | `VICTORY_SKIP_INTRO=1` | Skip the intro movie |
 | `MUTE=1` | No sound |
 
+On an RX 7800 XT under Fedora, `VICTORY_WC_POOLS_RAM=1` raised the same
+120-second Series X benchmark from **17.11 to 27.76 FPS** at 1080p with
+FSR 3.1.6 Quality and four list workers. Peak shared system RAM used by
+the GPU (GTT) increased by about **2.5 GiB**. Dedicated VRAM used by the
+title pools fell from 3,113 MiB to zero.
+[Benchmark details](docs/PERF-WC-POOLS-RAM.md)
+
 Every other setting is listed under [All settings](#all-settings).
 
 `F1` in the game opens a menu with these settings: it shows what is in `run.conf`, writes a change there and leaves

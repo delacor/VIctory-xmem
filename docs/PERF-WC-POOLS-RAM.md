@@ -36,3 +36,28 @@ respectively. The physical pool fixture verified CPU and GPU bytes under
 Wine with page movement off and on. An archived tuned build repeated at
 27.98 FPS in the same session.
 [Benchmark discussion on PR #823](https://github.com/lobomfz/VIctory-xmem/pull/823#issuecomment-7621264913)
+
+## Repeat on xmem f2029622
+
+The same four-worker benchmark and save were repeated with the
+refreshed Mesa and vkd3d patches. Benchmark build `b163cbf2` used
+the allocation change in all three runs. Only
+`VICTORY_WC_POOLS_RAM` changed between arms.
+
+| Measure | RAM before | Default placement | RAM after |
+| --- | ---: | ---: | ---: |
+| Actual world FPS over 120 seconds | 24.27 | 15.76 | 23.97 |
+| 1% low FPS | 16.1 | 11.5 | 15.7 |
+| Slowest rolling 10 seconds, FPS | 17.2 | 11.5 | 17.2 |
+| FPS at 5,500–6,250 draws/frame | 26.40 | 16.74 | 26.42 |
+| Counted reads through mapped VRAM, cumulative MiB | 0 | 721 | 0 |
+| Peak process GTT, MiB | 12,788 | 10,255 | 12,812 |
+| Late median GPU core clock, MHz | 2,515 | 1,666 | 2,536 |
+| Late median GPU memory clock, MHz | 456 | 456 | 456 |
+
+All three runs rendered the porch, hit zero in-world pipeline
+misses, and had clear GPU kernel logs. On the rebased PR, the
+default policy test passed each 18 GiB threshold and override
+case. With the placement variable unset, both Radeon pool
+fixtures verified CPU writes and GPU readback, with page
+movement off and on.
